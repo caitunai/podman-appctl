@@ -1,0 +1,20 @@
+# Appnet 默认配置。appnet config 将此模板写入 /etc/appnet/config.toml。
+# 填写本机参数后，先执行 appnet config validate，再执行 appnet init。
+# 防火墙规则由宿主机防火墙管理。部署时由 appnet 维护 /var/lib/appnet/services.toml。
+
+version = 1
+
+[host]
+# 宿主机上的 Linux bridge。容器通过 veth 接入，内网网卡作为路由出口。
+bridge = "br-app"
+
+# 每台主机分配独立的 IPv4 容器子网，网关为 bridge 在子网内的地址。
+# caitun001 示例：subnet 为 10.201.1.0/24，gateway 为 10.201.1.1。
+# caitun002 示例：subnet 为 10.201.2.0/24，gateway 为 10.201.2.1。
+subnet = ""
+gateway = ""
+
+# 填写宿主机实际使用的内网网卡和 IPv4 地址，地址字段只填写 IP。
+# lan_interface 示例：ens18。lan_address 示例：172.17.37.116。
+lan_interface = ""
+lan_address = ""
