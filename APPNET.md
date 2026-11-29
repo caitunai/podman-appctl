@@ -25,6 +25,21 @@ Appnet 面向现有两台 Linux 服务器，网络规划预留第三台。应用
 
 Appnet 使用 Go 1.27.0 或更新版本，交付 Linux 上的 `appnet` 可执行文件。仓库已建立 Go 模块和 Cobra 根命令，子命令按官方教程组织。`cmd/` 负责参数校验、错误和退出状态。配置解析和 Linux 网络操作放在 `internal/` 包。配置使用 Viper 读取 TOML，再用 Go 类型和业务规则校验。Linux 网络操作按需复用宿主机现有工具。Go 和库依赖版本以 `go.mod` 为准。参考 [Getting Started with Cobra](https://cobra.dev/docs/tutorials/getting-started/) 和 [Viper 配置文档](https://github.com/spf13/viper#reading-config-files)。
 
+### 构建 Linux 可执行文件
+
+在目标 Linux 服务器上，以普通用户在仓库根目录运行 `go build -o appnet .`。在其他系统上交叉编译时，设置 `GOOS=linux`，并让 `GOARCH` 匹配服务器架构。服务器的 `uname -m` 若输出 `x86_64`，使用 `amd64`，若输出 `aarch64`，使用 `arm64`。参考 [Go 构建目标说明](https://go.dev/doc/install/source#environment)。
+
+以 `amd64` 服务器为例，macOS 或 Linux shell 可以运行 `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o appnet .`。若从 Windows PowerShell 交叉编译，请在临时会话中运行以下命令。
+
+```powershell
+$env:GOOS = 'linux'
+$env:GOARCH = 'amd64'
+$env:CGO_ENABLED = '0'
+go build -o appnet .
+```
+
+构建产物是供目标 Linux 服务器使用的 `appnet`。如果构建提示 `undefined: unix.Flock`、`undefined: syscall.Stat_t` 或 `undefined: unix.O_NONBLOCK`，先用 `go env GOOS GOARCH` 确认目标系统和架构。
+
 ### 首版命令约定
 
 | 命令 | 调用方和时机 | 成功条件 |
@@ -41,7 +56,9 @@ Appnet 使用 Go 1.27.0 或更新版本，交付 Linux 上的 `appnet` 可执行
 
 ### 配置生成、校验与备份
 
-`appnet config` 使用随当前版本交付的 [TOML 模板](internal/config/config.default.toml)。后续在 `internal/config` 包中通过 `//go:embed config.default.toml` 嵌入同一份文件。模板只记录宿主机网络，包含配置格式版本 `version = 1`、默认 bridge 和字段说明，实际子网、网关、内网网卡和地址由管理员按本机情况填写。配置生成、覆盖和恢复的范围限于 `/etc/appnet/config.toml`。首次安装时，管理员填写并运行 `appnet config validate`，再通过 `appnet init` 应用宿主机网络。参考 [Go embed 文档](https://pkg.go.dev/embed)。
+`appnet config` 使用通过 `//go:embed` 打包的 [TOML 模板](internal/config/config.default.toml)。模板记录配置格式版本 `version = 1`、默认 bridge 和宿主机网络字段。首次生成、生成新版样例和覆盖均使用本机探测预填网络默认值。管理员确认并补齐参数后运行 `appnet config validate`，再通过 `appnet init` 应用宿主机网络。配置生成、覆盖和恢复的范围限于 `/etc/appnet/config.toml`。参考 [Go embed 文档](https://pkg.go.dev/embed)。
+
+优先采用本机主路由表中优先级最高的可用 IPv4 默认出口。没有可用默认路由时，仅在恰好一张可用物理网卡具备 IPv4 地址时采用该网卡。遇到同优先级多出口或网卡有多个可用地址时，命令提示需要手动填写的字段。容器子网优先复用可确认的 `br-app` 子网和网关，否则以本机内网 IP 的末段为起点，在 `10.201.0.0/16` 中选择一个与本机接口和已知路由无重叠的 `/24`，默认网关为子网内第一个可用地址。管理员需确认各宿主机使用不同子网，并按最终子网填写服务固定 IP 和防火墙映射。
 
 | 调用方式 | 行为 |
 | --- | --- |
@@ -50,9 +67,11 @@ Appnet 使用 Go 1.27.0 或更新版本，交付 Linux 上的 `appnet` 可执行
 | `appnet config --overwrite` | 显式重置。先备份已有配置，再用本版本模板原子替换 `/etc/appnet/config.toml`。重置后填写本机参数并校验。 |
 | `appnet config validate [file]` | 使用与网络命令相同的配置解码和校验规则。输入按 TOML 解析，包括采用备份后缀的文件。只报告文件本身的错误，并在配置格式版本不受支持时提示支持的版本。 |
 
-两个选项互斥。备份保留原文件内容，命名为 `config.toml.bak.<时间戳>`。备份和样例路径使用独占创建，避免覆盖历史文件。配置文件和备份由 root 持有，权限为 `0600`。备份或新文件写入失败时中止并报告原因，保留原生效配置。已成功创建的备份供管理员恢复。
+两个选项互斥。备份保留原文件内容，命名为 `config.toml.bak.<时间戳>`。备份和样例预设使用 UTC RFC3339 时间戳，遇到同秒重名时追加短后缀。文件使用独占创建，由 root 持有，权限为 `0600`。备份或新文件写入失败时中止并报告原因，保留原生效配置。已成功创建的备份供管理员恢复。
 
 常规升级先用 `--new` 生成新版样例，填入本机参数并用 `validate` 校验，确认已备份当前生效配置后再替换。回滚时先校验选中的备份，再由管理员将其内容写入同目录的临时文件并原子换回生效路径。配置替换后用 `appnet check` 核对宿主机现状。涉及网段或网关变更时，按宿主机网络迁移处理。
+
+验证 `config` 时，用户可先在选定的 Linux 环境中以普通用户运行 `go test ./...`。测试使用临时目录检查配置生成、备份、覆盖和文件校验。也可执行 `go run . config --help`，确认显示 `validate`、`--new` 和 `--overwrite`。写入实际 `/etc/appnet/` 配置的验收由管理员在试点主机上执行，需要撤回时按上述备份恢复流程操作。
 
 ### 服务登记和清理
 

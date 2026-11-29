@@ -1,0 +1,56 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const validHostTOML = `version = 1
+[host]
+bridge = "br-app"
+subnet = "10.201.1.0/24"
+gateway = "10.201.1.1"
+lan_interface = "ens18"
+lan_address = "172.17.37.116"
+`
+
+func TestValidateHostFile(t *testing.T) {
+	tests := []struct {
+		name     string
+		contents string
+		want     string
+	}{
+		{"valid backup", validHostTOML, ""},
+		{"template needs host values", string(defaultTemplate), "host.lan_interface is required"},
+		{"malformed TOML", validHostTOML + "[", "read TOML"},
+		{"unsupported version", strings.Replace(validHostTOML, "version = 1", "version = 2", 1), "unsupported version 2"},
+		{"wrong version type", strings.Replace(validHostTOML, "version = 1", `version = "1"`, 1), "version is required and must be an integer"},
+		{"old service table", validHostTOML + "[services]\n", `unknown field "services"`},
+		{"unknown host field", validHostTOML + `old_setting = "value"`, "old_setting"},
+		{"non-string interface", strings.Replace(validHostTOML, `"ens18"`, "18", 1), "host.lan_interface must be a string"},
+		{"gateway is broadcast", strings.Replace(validHostTOML, `"10.201.1.1"`, `"10.201.1.255"`, 1), "usable address inside host.subnet"},
+		{"LAN address overlaps", strings.Replace(validHostTOML, `"172.17.37.116"`, `"10.201.1.20"`, 1), "host.lan_address must be outside host.subnet"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// Backup filenames do not end in .toml and use the same decoder.
+			path := filepath.Join(t.TempDir(), "config.toml.bak.test")
+			if err := os.WriteFile(path, []byte(test.contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := Validate(path)
+			if test.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Validate returned %v, want an error containing %q", err, test.want)
+			}
+		})
+	}
+}

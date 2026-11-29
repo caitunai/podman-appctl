@@ -1,5 +1,5 @@
 # Appnet 默认配置。appnet config 将此模板写入 /etc/appnet/config.toml。
-# 填写本机参数后，先执行 appnet config validate，再执行 appnet init。
+# 确认探测到的本机参数并补齐留空字段，先执行 appnet config validate，再执行 appnet init。
 # 防火墙规则由宿主机防火墙管理。部署时由 appnet 维护 /var/lib/appnet/services.toml。
 
 version = 1
@@ -9,6 +9,7 @@ version = 1
 bridge = "br-app"
 
 # 每台主机分配独立的 IPv4 容器子网，网关为 bridge 在子网内的地址。
+# appnet config 会复用可确认的 br-app 地址，或从 10.201.0.0/16 中建议一个不与本机网段重叠的 /24。
 # caitun001 示例：subnet 为 10.201.1.0/24，gateway 为 10.201.1.1。
 # caitun002 示例：subnet 为 10.201.2.0/24，gateway 为 10.201.2.1。
 subnet = ""

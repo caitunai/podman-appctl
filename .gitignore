@@ -553,3 +553,5 @@ $RECYCLE.BIN/
 *.lnk
 
 # End of https://www.toptal.com/developers/gitignore/api/go,node,linux,macos,vuejs,python,windows,goland+all,sublimetext,visualstudiocode
+deploy.sh
+appnet

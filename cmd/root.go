@@ -11,6 +11,7 @@ func Execute() error {
 			return command.Help()
 		},
 	}
+	root.AddCommand(newConfigCommand())
 
 	return root.Execute()
 }

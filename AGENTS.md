@@ -5,6 +5,7 @@
 ## Go、Cobra 与配置
 
 - 使用 Go 实现 Appnet，交付 Linux 可执行文件 `appnet`。使用 `github.com/spf13/cobra` 构建根命令和子命令，按官方教程组织入口和 `cmd/`。参考 [Getting Started with Cobra](https://cobra.dev/docs/tutorials/getting-started/)。
+- 编写、修改、修复或重构 Go 代码时，使用 JetBrains Modern Go Guidelines 技能（`modern-go-guidelines:use-modern-go`）。以 `go.mod` 声明的 Go 版本选择对应指南，优先采用能改善可读性、正确性和运行效率的现代 Go 语法与标准库。技能 CLI 的安装、执行和验证遵守下节的命令执行约定。参考 [JetBrains/go-modern-guidelines](https://github.com/JetBrains/go-modern-guidelines)。
 - Cobra 命令负责参数、帮助和退出状态，网络逻辑放在独立的 `internal/` 包。用 `RunE` 返回错误。用 `go.mod` 明确最低 Go 版本和依赖版本，并保存 `go.sum`。
 - 使用 `github.com/spf13/viper` 读取 TOML。`/etc/appnet/config.toml` 只保存宿主机配置，防火墙规则由宿主机管理。Appnet 在部署时维护 root 所有的 `/var/lib/appnet/services.toml`，存储项目、部署 UID、容器名和固定 IP。校验两类文件的格式版本、必填字段和地址，并拒绝未知字段。
 - 首版命令为 `config`、`init`、`check`、`attach <service>`、`detach <service>` 和 `status`。配置生成、备份和覆盖由 root 执行。已有配置时，`--new` 先备份再生成独立样例，`--overwrite` 先备份再原子替换。备份或写入失败时保留原配置。
