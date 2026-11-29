@@ -77,6 +77,9 @@ func Initialize(ctx context.Context, log io.Writer) error {
 	if err := initializeSNAT(ctx, host, run); err != nil {
 		return fmt.Errorf("configure Appnet IPv4 SNAT: %w", err)
 	}
+	if err := initializeDNAT(ctx, host, run); err != nil {
+		return fmt.Errorf("restore Appnet IPv4 DNAT: %w", err)
+	}
 	if err := pruneServiceHosts(); err != nil {
 		return fmt.Errorf("prune stale Appnet records in /etc/hosts: %w", err)
 	}

@@ -159,7 +159,7 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 	if err != nil {
 		return ServiceNetwork{}, err
 	}
-	if !host.Subnet.Contains(entry.IPv4) || entry.IPv4 == host.Subnet.Addr() || entry.IPv4 == host.Gateway.Addr() || !host.Subnet.Contains(entry.IPv4.Next()) {
+	if !usableContainerIPv4(host, entry.IPv4) {
 		return ServiceNetwork{}, fmt.Errorf("IPv4 address %s is not available for a container in %s", entry.IPv4, host.Subnet)
 	}
 	if err := check(ctx, host, commands.host); err != nil {
@@ -273,6 +273,10 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 	return result, nil
 }
 
+func usableContainerIPv4(host config.HostNetwork, addr netip.Addr) bool {
+	return host.Subnet.Contains(addr) && addr != host.Subnet.Addr() && addr != host.Gateway.Addr() && host.Subnet.Contains(addr.Next())
+}
+
 func (store *serviceStore) vethName(prefix string, links []link) (string, error) {
 	used := make(map[string]bool, len(links)+len(store.attachments))
 	for _, iface := range links {
@@ -349,6 +353,17 @@ func (store *serviceStore) detach(ctx context.Context, commands serviceCommands,
 	}
 	if err := authorizeService(caller, service, entry); err != nil {
 		return ServiceNetwork{}, err
+	}
+	if remove {
+		forwards, err := store.loadForwards()
+		if err != nil {
+			return ServiceNetwork{}, err
+		}
+		for port, forward := range forwards {
+			if forward.Service == service {
+				return ServiceNetwork{}, fmt.Errorf("remove DNAT mapping %s before removing service %q", port, service)
+			}
+		}
 	}
 	if recorded || remove {
 		client, err := newPodmanClient(entry.OwnerUID, commands.log)

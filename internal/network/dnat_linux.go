@@ -1,0 +1,252 @@
+package network
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/caitunai/appnet/internal/config"
+)
+
+const dnatLoopbackAddress = "127.0.0.1"
+
+type dnatInterface struct {
+	link net.Interface
+	ipv4 []netip.Addr
+}
+
+type dnatPlan struct {
+	bridge net.Interface
+	chains []nftChain
+}
+
+// AddDNAT saves and applies an IPv4 port mapping to a registered service.
+func AddDNAT(ctx context.Context, log io.Writer, forward DNATForward) error {
+	if os.Geteuid() != 0 {
+		return errors.New("configuring DNAT requires root")
+	}
+	if err := forward.validate(); err != nil {
+		return err
+	}
+	store, err := openServiceStore(registryDirectory, runtimeDirectory)
+	if err != nil {
+		return err
+	}
+	defer store.close()
+	forwards, err := store.loadForwards()
+	if err != nil {
+		return err
+	}
+	previous, exists := forwards[forward.key()]
+	if exists && (previous.Service != forward.Service || previous.ContainerPort != forward.ContainerPort || !slices.Equal(previous.ExcludeInterfaces, forward.ExcludeInterfaces)) {
+		return fmt.Errorf("host port %s is already registered, remove the existing DNAT mapping first", forward.key())
+	}
+	host, err := config.LoadHost()
+	if err != nil {
+		return err
+	}
+	run := loggedCommands(log)
+	if err := check(ctx, host, run); err != nil {
+		return err
+	}
+	if forwards == nil {
+		forwards = make(map[forwardPort]DNATForward)
+	}
+	forwards[forward.key()] = forward
+	plan, err := resolveDNAT(host, store.entries, forwards)
+	if err != nil {
+		return err
+	}
+	// Persist first so that a live mapping always has a registry entry reserving its target.
+	if !exists {
+		if err := store.saveForwards(forwards); err != nil {
+			return err
+		}
+	}
+	if err := store.applyDNAT(ctx, run, plan); err != nil {
+		return fmt.Errorf("DNAT mapping %s is saved but could not be applied, retry dnat add or appnet init: %w", forward.key(), err)
+	}
+	return nil
+}
+
+// RemoveDNAT withdraws an IPv4 host port mapping.
+func RemoveDNAT(ctx context.Context, log io.Writer, protocol string, port uint16) error {
+	if os.Geteuid() != 0 {
+		return errors.New("removing DNAT requires root")
+	}
+	key := forwardPort{protocol: protocol, port: port}
+	if err := key.validate(); err != nil {
+		return err
+	}
+	store, err := openServiceStore(registryDirectory, runtimeDirectory)
+	if err != nil {
+		return err
+	}
+	defer store.close()
+	forwards, err := store.loadForwards()
+	if err != nil {
+		return err
+	}
+	if _, exists := forwards[key]; !exists {
+		return nil
+	}
+	delete(forwards, key)
+	var plan dnatPlan
+	if len(forwards) != 0 {
+		host, err := config.LoadHost()
+		if err != nil {
+			return err
+		}
+		plan, err = resolveDNAT(host, store.entries, forwards)
+		if err != nil {
+			return err
+		}
+	}
+	// Withdraw live rules before deleting the registry entry that reserves the target.
+	if err := store.applyDNAT(ctx, loggedCommands(log), plan); err != nil {
+		return fmt.Errorf("withdraw DNAT mapping %s: %w", key, err)
+	}
+	return store.saveForwards(forwards)
+}
+
+func initializeDNAT(ctx context.Context, host config.HostNetwork, run commandRunner) error {
+	store, err := openServiceStore(registryDirectory, runtimeDirectory)
+	if err != nil {
+		return err
+	}
+	defer store.close()
+	forwards, err := store.loadForwards()
+	if err != nil || forwards == nil {
+		return err
+	}
+	plan, err := resolveDNAT(host, store.entries, forwards)
+	if err != nil {
+		return err
+	}
+	return store.applyDNAT(ctx, run, plan)
+}
+
+func resolveDNAT(host config.HostNetwork, entries map[string]Registration, forwards map[forwardPort]DNATForward) (dnatPlan, error) {
+	if len(forwards) == 0 {
+		return dnatPlan{}, nil
+	}
+	interfaces, err := physicalInterfaces()
+	if err != nil {
+		return dnatPlan{}, err
+	}
+	bridge, err := net.InterfaceByName(host.Bridge)
+	if err != nil {
+		return dnatPlan{}, fmt.Errorf("find Appnet bridge %q for DNAT: %w", host.Bridge, err)
+	}
+	return buildDNAT(host, *bridge, entries, forwards, interfaces)
+}
+
+func physicalInterfaces() ([]dnatInterface, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list host interfaces: %w", err)
+	}
+	physical, err := deviceBackedInterfaces("/sys/class/net", interfaces)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]dnatInterface, 0, len(physical))
+	for _, link := range physical {
+		addresses, err := link.Addrs()
+		if err != nil {
+			return nil, fmt.Errorf("list addresses for network interface %q: %w", link.Name, err)
+		}
+		iface := dnatInterface{link: link}
+		for _, address := range addresses {
+			value, _, _ := strings.Cut(address.String(), "/")
+			if ip, err := netip.ParseAddr(value); err == nil && ip.Is4() {
+				iface.ipv4 = append(iface.ipv4, ip)
+			}
+		}
+		result = append(result, iface)
+	}
+	return result, nil
+}
+
+func deviceBackedInterfaces(sysfs string, interfaces []net.Interface) ([]net.Interface, error) {
+	var physical []net.Interface
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(sysfs, iface.Name, "device")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("inspect device for network interface %q: %w", iface.Name, err)
+		}
+		physical = append(physical, iface)
+	}
+	slices.SortFunc(physical, func(a, b net.Interface) int { return cmp.Compare(a.Name, b.Name) })
+	return physical, nil
+}
+
+func buildDNAT(host config.HostNetwork, bridge net.Interface, entries map[string]Registration, forwards map[forwardPort]DNATForward, interfaces []dnatInterface) (dnatPlan, error) {
+	ports := slices.SortedFunc(maps.Keys(forwards), func(a, b forwardPort) int {
+		return cmp.Or(cmp.Compare(a.protocol, b.protocol), cmp.Compare(a.port, b.port))
+	})
+	prerouting := nftChain{name: "prerouting", kind: "nat", hook: "prerouting", priority: -99}
+	output := nftChain{name: "output", kind: "nat", hook: "output", priority: -99}
+	postrouting := nftChain{name: "postrouting", kind: "nat", hook: "postrouting", priority: 101}
+	// Reject loopback addresses already on the wire, before conntrack can rewrite genuine replies.
+	guard := nftChain{name: "loopback_guard", kind: "filter", hook: "prerouting", priority: -310, rules: []nftRule{
+		nftInterfaceRule("iif", bridge, "ip saddr 127.0.0.0/8 drop"),
+		nftInterfaceRule("iif", bridge, "ip daddr 127.0.0.0/8 drop"),
+	}}
+	for _, port := range ports {
+		forward := forwards[port]
+		entry, ok := entries[forward.Service]
+		if !ok {
+			return dnatPlan{}, fmt.Errorf("DNAT mapping %s refers to unregistered service %q", port, forward.Service)
+		}
+		if !usableContainerIPv4(host, entry.IPv4) {
+			return dnatPlan{}, fmt.Errorf("DNAT target %s for service %q is not a usable container address in %s", entry.IPv4, forward.Service, host.Subnet)
+		}
+		target := netip.AddrPortFrom(entry.IPv4, forward.ContainerPort)
+		forwardTo := fmt.Sprintf("%s dport %d counter dnat to %s", port.protocol, port.port, target)
+		addresses := []netip.Addr{netip.MustParseAddr(dnatLoopbackAddress)}
+		for _, iface := range interfaces {
+			if !slices.Contains(forward.ExcludeInterfaces, iface.link.Name) {
+				prerouting.rules = append(prerouting.rules, nftInterfaceRule("iif", iface.link, "fib daddr type local "+forwardTo))
+				addresses = append(addresses, iface.ipv4...)
+			}
+		}
+		slices.SortFunc(addresses, netip.Addr.Compare)
+		for _, address := range slices.Compact(addresses) {
+			statement := fmt.Sprintf("ip daddr %s %s", address, forwardTo)
+			output.rules = append(output.rules, nftRule{command: statement, listing: statement})
+		}
+		// Give localhost clients a reachable source address in the container's namespace.
+		statement := fmt.Sprintf("ip saddr 127.0.0.0/8 ip daddr %s %s dport %d ct original ip daddr %s ct original proto-dst %d counter snat to %s",
+			entry.IPv4, port.protocol, target.Port(), dnatLoopbackAddress, port.port, host.Gateway.Addr())
+		postrouting.rules = append(postrouting.rules, nftInterfaceRule("oif", bridge, statement))
+	}
+	return dnatPlan{bridge: bridge, chains: []nftChain{prerouting, output, postrouting, guard}}, nil
+}
+
+func (store *serviceStore) applyDNAT(ctx context.Context, run commandRunner, plan dnatPlan) error {
+	if err := store.restoreDNATLoopback(ctx, run, plan.bridge); err != nil {
+		return err
+	}
+	if err := applyNATTable(ctx, run, "appnet_dnat", plan.chains); err != nil {
+		return err
+	}
+	if len(plan.chains) == 0 {
+		return nil
+	}
+	return store.enableDNATLoopback(ctx, run, plan.bridge)
+}

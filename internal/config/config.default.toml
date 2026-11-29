@@ -1,6 +1,6 @@
 # Appnet 默认配置。appnet config 将此模板写入 /etc/appnet/config.toml。
 # 确认探测到的本机参数并补齐留空字段，先执行 appnet config validate，再执行 appnet init。
-# appnet init 管理出站 SNAT。入站端口映射和转发放行由宿主机防火墙管理。
+# appnet init 管理出站 SNAT，appnet dnat 管理入站端口映射，转发放行由宿主机防火墙管理。
 # 部署时由 appnet 维护 /var/lib/appnet/services.toml。
 
 version = 1

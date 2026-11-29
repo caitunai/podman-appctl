@@ -11,7 +11,7 @@ func Execute() error {
 			return command.Help()
 		},
 	}
-	root.AddCommand(newConfigCommand(), newInitCommand(), newInstallCommand(), newCheckCommand(), newAttachCommand(), newDetachCommand())
+	root.AddCommand(newConfigCommand(), newInitCommand(), newInstallCommand(), newCheckCommand(), newAttachCommand(), newDetachCommand(), newDNATCommand())
 
 	return root.Execute()
 }

@@ -36,7 +36,7 @@ func TestInitializeSNAT(t *testing.T) {
 		{name: "replaces an outdated table in one transaction", commands: []expectedCommand{present, old, replace, ready}},
 		{name: "preserves an unmanaged table", commands: []expectedCommand{present, unmanaged}, want: "is not managed by Appnet"},
 		{name: "reports a failed transaction", commands: []expectedCommand{present, old, failed}, want: "transaction failed"},
-		{name: "reports rule drift after applying", commands: []expectedCommand{missing, install, old}, want: "does not contain the expected SNAT configuration"},
+		{name: "reports rule drift after applying", commands: []expectedCommand{missing, install, old}, want: "does not contain the expected NAT configuration"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

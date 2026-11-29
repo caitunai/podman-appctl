@@ -7,18 +7,18 @@ Appnet 面向现有两台 Linux 服务器，网络规划预留第三台。应用
 - 两台主机上的容器可以分别通过对方的宿主机内网 IP 和发布端口，主动连接对方的服务。容器也能访问局域网里的 Redis、MySQL 等服务。
 - 任一宿主机重启或两台同时冷启动后，宿主机网络和 rootless 容器自动恢复，无需用户登录。
 - 容器使用手工分配的固定 IPv4 地址，重启和换镜像时沿用。同机容器通过本机 bridge 通信。
-- `appnet init` 恢复容器出站 SNAT。宿主机使用固定的 nftables DNAT 发布内网端口。
+- `appnet dnat` 发布宿主机 IPv4 端口。`appnet init` 恢复已登记的入站映射和容器出站 SNAT。
 
 ## 功能规划
 
 | 功能 | 首版范围 | 负责组件 |
 | --- | --- | --- |
 | 配置生成、校验与升级 | 首次安装生成标准 TOML。安装新版后可生成供比对的配置，校验候选配置，或备份后显式覆盖。 | `appnet config` 和 `appnet config validate` |
-| 宿主机网络 | 每台主机一座 bridge、一个 IPv4 子网和一个内网出口。首次部署和系统启动时恢复 bridge、网关、转发和出站 SNAT。 | `appnet init`，宿主机防火墙负责 DNAT 和转发放行。 |
+| 宿主机网络 | 每台主机一座 bridge、一个 IPv4 子网和一个内网出口。首次部署和系统启动时恢复 bridge、网关、转发及 NAT。 | `appnet init`，宿主机防火墙负责转发放行。 |
 | 服务登记与接网 | 首次部署时登记服务并接网。以后按登记的 UID、容器名和固定 IP 接入 veth，配置 `lo` 和默认路由。 | `appnet attach` |
 | 容器清理 | 普通停止时清理运行时网络，保留服务登记供重启使用。永久下线时清理对应登记。 | `appnet detach` |
 | 服务状态 | 汇总本机已登记服务的容器和接网状态，支持按部署项目或服务筛选。 | `appnet status` |
-| 跨主机与局域网访问 | 由两端宿主机发布固定内网端口，出站使用各自的宿主机 IPv4 作为 SNAT 地址。地址和域名通过现有配置维护。 | `appnet init`、宿主机 nftables 和现有内网 DNS |
+| 跨主机与局域网访问 | 由两端宿主机发布固定内网端口，出站使用各自的宿主机 IPv4 作为 SNAT 地址。地址和域名通过现有配置维护。 | `appnet dnat`、`appnet init`、宿主机防火墙和现有内网 DNS |
 | 开机启动与诊断 | 系统服务先初始化并检查本机网络，用户服务再初始化、接网和启动容器。失败时通过退出码和 journal 定位，系统按配置重试。 | `appnet init`、`appnet check`、systemd 系统服务及 `www` 用户服务 |
 
 ## 技术选型与命令行
@@ -51,6 +51,8 @@ go build -o appnet .
 | `appnet check` | 系统服务或管理员调用。只读检查宿主机配置、内网网卡、bridge、网关和 IPv4 转发。 | 宿主机网络条件已具备。防火墙和真实业务连通性由验收测试确认。 |
 | `appnet attach <service>` | 在 `podman init` 成功后、应用启动前调用。首次部署由管理员提供登记参数，日常启动由 `www` 通过受限入口按服务标识接网。 | 当前容器的 veth、固定 IP 和默认路由已就绪，`<service>.internal` 已写入宿主机 hosts。首次调用同时保存服务登记。 |
 | `appnet detach <service>` | `www` 通过受限入口，在应用停止或启动中断后调用。管理员永久下线服务时使用 `--remove`。 | 已停用且归属明确的网络资源及服务域名已清理。`--remove` 在清理成功后删除服务登记。 |
+| `appnet dnat add <service>` | 管理员以 root 权限发布本机已登记服务的 IPv4 端口。 | 持久记录映射，并使用 nftables 支持未排除的物理网卡入站流量及宿主机本地访问。 |
+| `appnet dnat remove` | 管理员按协议和宿主机端口撤回 Appnet 映射。 | 已撤回映射，后续启动时不会恢复该映射。 |
 | `appnet status` | 管理员在部署后或排查故障时调用。可按本机项目或服务筛选。 | 只读显示选中服务的容器状态与接网状态。 |
 
 接网和清理的唯一位置参数 `<service>` 对应本机服务登记中的唯一标识。Cobra 提供 `--help`，各子命令通过 `RunE` 返回错误。成功退出码为 `0`，参数错误、权限错误及检查或操作失败返回非零退出码。错误信息包含失败环节，涉及容器时标记服务标识，供 systemd 写入 journal。等待超时和重试由 systemd 单元控制。
@@ -131,14 +133,39 @@ Appnet 串行校验和更新登记文件，并使用原子替换写入。首次�
 
 ### 跨主机访问与端口发布
 
-每台宿主机用 nftables DNAT 将自己的内网 IP 和端口映射到本机容器的固定地址。调用方只需要知道对方的宿主机内网 IP 和端口，也可以用现有内网 DNS 指向该宿主机。下面是两边各发布一个服务的示例。
+`appnet dnat` 用 nftables 将宿主机 IPv4 的入站端口映射到已登记服务的固定 IPv4 和容器端口。调用方只需要知道对方的宿主机 IP 和端口，也可以用现有内网 DNS 指向该宿主机。下面是两边各发布一个服务的示例。
 
 | 发布主机 | 调用方使用的地址 | DNAT 目标 |
 | --- | --- | --- |
 | `caitun001` | `172.17.37.116:8090/tcp` | `10.201.1.20:8090` |
 | `caitun002` | `172.17.37.117:8081/tcp` | `10.201.2.20:8081` |
 
-跨主机流量由发起方宿主机做出站 SNAT，再由接收方宿主机做 DNAT 并转发到容器。两台主机均启用 IPv4 转发，在现有防火墙中放行实际需要的 TCP 或 UDP 端口及回程流量。入站来源可限定为对端宿主机内网 IP。发布前核对宿主机已有监听和 NAT 规则，并确认应用监听容器网卡上的目标端口。映射随宿主机启动加载，容器重启或换镜像时沿用。
+在管理员的服务器 shell 中执行。以下示例将宿主机 TCP `18000` 映射到 `appnet-http-test` 的 `8000`。
+
+```sh
+sudo appnet dnat add appnet-http-test --host-port 18000 --container-port 8000
+```
+
+默认协议为 TCP，使用 `--protocol udp` 可以发布 UDP。同一协议和宿主机端口对应一条 Appnet 映射。可重复传入 `--exclude-interface` 排除多个入站接口。例如要排除 `eth1` 和 `eno2`，首次发布时执行：
+
+```sh
+sudo appnet dnat add appnet-http-test --host-port 18000 --container-port 8000 \
+  --exclude-interface eth1 --exclude-interface eno2
+```
+
+Appnet 选择 Linux `/sys/class/net/<接口>/device` 对应物理设备的网卡，包括虚拟机看到的硬件网卡。`prerouting` 规则接收从未排除的物理网卡进入且发往宿主机 IPv4 的连接。宿主机本地通过 `output` 规则连接 `127.0.0.1` 或未排除物理网卡的 IPv4。排除全部物理网卡时，保留 `127.0.0.1` 的本机发布。新增物理网卡或变更地址后，运行 `sudo appnet init` 更新已登记映射的范围。
+
+本机从回环地址访问容器时，Appnet 将发往容器的源地址转换为 bridge 网关，并在 Appnet bridge 启用 `route_localnet` 以接收回包。启用前先建立入站规则，丢弃从 bridge 收到、源或目的地址为 `127.0.0.0/8` 的报文。撤回最后一个映射时，先恢复 Appnet 改动的 bridge 路由设置，再撤回此规则。参考 [Linux IPv4 路由设置](https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html)。
+
+映射保存在 root 所有的 `/var/lib/appnet/dnat.toml`，应用到独立的 `ip appnet_dnat` 表。`appnet init` 在重启和防火墙全量重载后恢复映射。`add` 失败时若提示映射已保存，可在修复原因后重试相同命令。停机或更换容器时沿用原映射。永久下线服务或修改发布前，先按协议和宿主机端口撤回映射。
+
+```sh
+sudo appnet dnat remove --host-port 18000
+```
+
+跨主机流量由发起方宿主机做出站 SNAT，再由接收方宿主机做 DNAT 并转发到容器。宿主机防火墙负责允许需要的 `FORWARD` 流量和回程，入站来源可限定为对端宿主机内网 IP。发布前核对宿主机已有监听和 NAT 规则，并确认应用监听容器网卡上的目标端口。已有 NAT 规则若先为连接建立映射，该连接会沿用它。撤回后使用新连接验证，既有连接由连接跟踪保留原映射直至结束或超时。参考 [nftables NAT 行为](https://wiki.nftables.org/wiki-nftables/index.php/Performing_Network_Address_Translation_(NAT))。
+
+验收时运行 `sudo nft list table ip appnet_dnat`，确认规则的入口、协议和目标。从宿主机运行 `curl --connect-timeout 5 http://127.0.0.1:18000/` 和 `curl --connect-timeout 5 http://172.30.9.55:18000/`。再从另一台主机访问 `172.30.9.55:18000` 单独验证物理网卡入站。若有排除网卡，再从该网卡所在网络用新连接验证其地址上的端口未发布。通过 `appnet dnat remove` 撤回试点映射。
 
 Podman 原生 `--publish`（Quadlet `PublishPort=`）通过 Podman 管理的网络发布端口。当前默认使用 `pasta` 时，加上该参数仍会沿用 `pasta` 出站。Appnet 试点容器用 `--network=none` 创建，再接上宿主机管理的 veth，由宿主机 nftables 负责发布端口。这一路径的容器启动配置省略 Podman 原生端口映射。
 
@@ -148,7 +175,7 @@ Podman 原生 `--publish`（Quadlet `PublishPort=`）通过 Podman 管理的网�
 
 `appnet init` 在 Linux 宿主机上使用 `nft` 创建并核对专用的 `table ip appnet_snat`。仅当流量源地址属于 `host.subnet` 且从 `host.lan_interface` 出口发送时，规则才将源地址转换为 `host.lan_address`。例如 `10.201.55.0/24` 经 `eth0` 出站时转换为 `172.30.9.55`。Redis、MySQL 等服务的来源白名单据此配置。目标主机需安装 nftables 命令行工具。
 
-`appnet_snat` 表由 Appnet 的 `Managed by Appnet` 表注释标识。首次创建和配置变化使用单次 nftables 事务，已有规则符合配置时沿用。如果同名表缺少该标识，`init` 报告冲突。出站链优先级为 `101`，排在常规 `srcnat` 优先级 `100` 之后。宿主机已有 NAT 规则若先为连接建立映射，该连接沿用已有映射。宿主机防火墙负责 `FORWARD` 放行回程和出站流量以及入站 DNAT。参考 [nftables 链与优先级](https://netfilter.org/projects/nftables/manpage.html#CHAINS) 和 [nftables NAT 行为](https://wiki.nftables.org/wiki-nftables/index.php/Performing_Network_Address_Translation_(NAT))。
+`appnet_snat` 表由 Appnet 的 `Managed by Appnet` 表注释标识。首次创建和配置变化使用单次 nftables 事务，已有规则符合配置时沿用。如果同名表缺少该标识，`init` 报告冲突。出站链优先级为 `101`，排在常规 `srcnat` 优先级 `100` 之后。宿主机已有 NAT 规则若先为连接建立映射，该连接沿用已有映射。宿主机防火墙负责通过 `FORWARD` 放行回程和出站流量。参考 [nftables 链与优先级](https://netfilter.org/projects/nftables/manpage.html#CHAINS) 和 [nftables NAT 行为](https://wiki.nftables.org/wiki-nftables/index.php/Performing_Network_Address_Translation_(NAT))。
 
 试点时由管理员运行 `sudo appnet init` 和 `sudo nft list table ip appnet_snat`，确认只有一条匹配当前子网和出口网卡的 SNAT 规则。由部署用户发起一条新的 IPv4 连接，例如 `podman exec appnet-http-test curl -4 --max-time 15 https://www.baidu.com/`。若流量命中 Appnet 的 SNAT，规则计数会增加，出口网卡抓包可看到源地址为 `host.lan_address`。重复运行 `init` 应沿用规则和计数。恢复旧版 Appnet 后，可由管理员确认表注释并运行 `sudo nft delete table ip appnet_snat` 撤回该表。
 
@@ -176,7 +203,7 @@ MySQL、持久化 Redis 的地址固定到实际承载数据的实例。使用�
 
 系统启动时，unit 在 `network-online.target` 之后执行 `appnet init`。默认 unit 同时声明 `After=nftables.service`，如果 nftables 服务参与启动，先加载宿主机规则再建立 Appnet 的 SNAT 表。已安装旧 unit 且用 `nftables.service` 加载防火墙的主机，可通过 `sudo systemctl edit appnet.service` 在 `[Unit]` 中补充 `After=nftables.service`。unit 使用 `Type=oneshot` 和 `RemainAfterExit=yes` 表示初始化成功，失败时按间隔重试。就绪只依赖本机，另一台主机或数据库暂时离线时，本机容器仍能启动。参考 [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)。
 
-`appnet init` 从宿主机配置恢复 SNAT，DNAT 和放行规则由现有防火墙加载并持久化。若防火墙重载使用 `flush ruleset`，完成重载后再执行 `sudo appnet init` 恢复 Appnet 的表。验收包括防火墙重载后的实际转发，以及 SSH 等宿主机服务仍可访问。
+`appnet init` 从宿主机配置和映射登记恢复 SNAT 与 DNAT。放行规则由现有防火墙加载并持久化。`flush ruleset` 会一并移除回环防护。使用这种方式重载防火墙前，先临时关闭 Appnet bridge 的 `route_localnet`，完成后再执行 `sudo appnet init`，由 Appnet 按顺序恢复规则和本机转发。验收包括防火墙重载后的实际转发，以及 SSH 等宿主机服务仍可访问。
 
 ### 容器 DNS
 
@@ -256,6 +283,6 @@ MySQL、持久化 Redis 的地址固定到实际承载数据的实例。使用�
 | 防火墙重载和回滚 | 正常重载后实际转发仍可用。停止试点并撤销相关配置、恢复原有 Quadlet 后，业务可回到原 Podman 网络，数据挂载可继续使用。 |
 | 性能对比 | 用同一主机、镜像、业务负载及吞吐量，与现有 `pasta` 路径对比宿主机总 CPU 和 P95 延迟，确认纳入试点的出站和跨主机流量确实绕开 `pasta`。 |
 
-容器启停和日志由 systemd 与 journalctl 处理，端口规则由现有防火墙维护，配置恢复使用备份和手动回滚步骤。
+容器启停和日志由 systemd 与 journalctl 处理，端口映射由 `appnet dnat` 管理，流量放行由现有防火墙维护。配置恢复使用备份和手动回滚步骤。
 
 确实需要跨主机访问容器 IP 或保留容器源 IP 时，再评估静态路由和 SNAT 豁免。自动 IPAM、服务注册表、动态 DNS 视图、通用端口 CLI、常驻修复进程和多发行版适配留待出现实际需求时再评估。

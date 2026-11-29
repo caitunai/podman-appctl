@@ -1,0 +1,39 @@
+package network
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+)
+
+// DNATForward publishes a host port to a registered service on eligible interfaces.
+type DNATForward struct {
+	Protocol          string
+	HostPort          uint16
+	Service           string
+	ContainerPort     uint16
+	ExcludeInterfaces []string
+}
+
+type forwardPort struct {
+	protocol string
+	port     uint16
+}
+
+func (port forwardPort) String() string {
+	return port.protocol + ":" + strconv.FormatUint(uint64(port.port), 10)
+}
+
+func (port forwardPort) validate() error {
+	if port.protocol != "tcp" && port.protocol != "udp" {
+		return fmt.Errorf("unsupported DNAT protocol %q: use tcp or udp", port.protocol)
+	}
+	if port.port == 0 {
+		return errors.New("host port must be between 1 and 65535")
+	}
+	return nil
+}
+
+func (forward DNATForward) key() forwardPort {
+	return forwardPort{protocol: forward.Protocol, port: forward.HostPort}
+}
