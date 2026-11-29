@@ -1,0 +1,256 @@
+package network
+
+import (
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/netip"
+	"os"
+
+	"github.com/spf13/viper"
+	"golang.org/x/sys/unix"
+
+	"github.com/caitunai/appnet/internal/atomicfile"
+	"github.com/caitunai/appnet/internal/config"
+)
+
+const (
+	registryFile    = "services.toml"
+	attachmentsFile = "attachments.json"
+)
+
+type serviceStore struct {
+	registryRoot *os.Root
+	runtimeRoot  *os.Root
+	lock         *os.File
+	entries      map[string]Registration
+	attachments  map[string]attachment
+}
+
+func openServiceStore(registryPath, runtimePath string) (*serviceStore, error) {
+	store := &serviceStore{}
+	if err := store.open(registryPath, runtimePath); err != nil {
+		store.close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func (store *serviceStore) open(registryPath, runtimePath string) error {
+	var err error
+	store.registryRoot, err = serviceDirectory(registryPath)
+	if err != nil {
+		return err
+	}
+	store.lock, err = store.registryRoot.Open(".")
+	if err != nil {
+		return fmt.Errorf("open service registry lock: %w", err)
+	}
+	if err := unix.Flock(int(store.lock.Fd()), unix.LOCK_EX); err != nil {
+		return fmt.Errorf("lock service registry: %w", err)
+	}
+	store.runtimeRoot, err = serviceDirectory(runtimePath)
+	if err != nil {
+		return err
+	}
+	registry, err := readServiceFile(store.registryRoot, registryFile)
+	if err != nil {
+		return err
+	}
+	store.entries, err = decodeRegistry(registry)
+	if err != nil {
+		return fmt.Errorf("read service registry: %w", err)
+	}
+	data, err := readServiceFile(store.runtimeRoot, attachmentsFile)
+	if err != nil {
+		return err
+	}
+	store.attachments, err = decodeAttachments(data)
+	if err != nil {
+		return fmt.Errorf("read attachments: %w", err)
+	}
+	for service, current := range store.attachments {
+		if entry, exists := store.entries[service]; exists && entry != current.Registration {
+			return fmt.Errorf("attachment for service %q differs from its registration", service)
+		}
+	}
+	return nil
+}
+
+func decodeAttachments(data []byte) (map[string]attachment, error) {
+	attachments := make(map[string]attachment)
+	if data == nil {
+		return attachments, nil
+	}
+	if err := json.Unmarshal(data, &attachments, json.RejectUnknownMembers(true)); err != nil {
+		return nil, err
+	}
+	if attachments == nil {
+		return nil, errors.New("invalid empty attachments record")
+	}
+	for service, current := range attachments {
+		if err := current.Registration.validate(service); err != nil {
+			return nil, err
+		}
+		if !hostVethName.MatchString(current.HostInterface) || !containerID.MatchString(current.ContainerID) || current.NetNS.Inode == 0 ||
+			current.Bridge == "" || current.CIDR.Addr() != current.Registration.IPv4 || !current.Gateway.Is4() || !current.CIDR.Contains(current.Gateway) ||
+			current.VethGroup > math.MaxInt32 {
+			return nil, fmt.Errorf("invalid attachment record for service %q", service)
+		}
+		if current.VethGroup == 0 {
+			// Records from before group configuration used the original default group.
+			current.VethGroup = config.DefaultVethGroup
+			attachments[service] = current
+		}
+	}
+	return attachments, nil
+}
+
+func (store *serviceStore) close() {
+	if store.runtimeRoot != nil {
+		_ = store.runtimeRoot.Close()
+	}
+	if store.lock != nil {
+		_ = store.lock.Close()
+	}
+	if store.registryRoot != nil {
+		_ = store.registryRoot.Close()
+	}
+}
+
+func serviceDirectory(path string) (*os.Root, error) {
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create service directory %q: %w", path, err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("inspect service directory %q: %w", path, err)
+	}
+	if !info.IsDir() || !rootOwned(info) {
+		return nil, fmt.Errorf("service directory %q must be owned and writable only by root", path)
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, fmt.Errorf("open service directory %q: %w", path, err)
+	}
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(info, opened) || !rootOwned(opened) {
+		_ = root.Close()
+		return nil, fmt.Errorf("service directory %q changed while opening it", path)
+	}
+	return root, nil
+}
+
+func rootOwned(info os.FileInfo) bool {
+	return ownerUID(info) == 0 && info.Mode().Perm()&0o022 == 0
+}
+
+func readServiceFile(root *os.Root, name string) ([]byte, error) {
+	file, err := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", name, err)
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("inspect %s: %w", name, err)
+	}
+	if !info.Mode().IsRegular() || !rootOwned(info) {
+		return nil, fmt.Errorf("%s must be a regular file owned and writable only by root", name)
+	}
+	return io.ReadAll(file)
+}
+
+func decodeRegistry(data []byte) (map[string]Registration, error) {
+	entries := make(map[string]Registration)
+	if data == nil {
+		return entries, nil
+	}
+	decoder, err := viper.NewCodecRegistry().Decoder("toml")
+	if err != nil {
+		return nil, err
+	}
+	raw := make(map[string]any)
+	if err := decoder.Decode(data, raw); err != nil {
+		return nil, err
+	}
+	services, ok := raw["services"].(map[string]any)
+	if len(raw) != 2 || raw["version"] != int64(serviceVersion) || !ok {
+		return nil, errors.New("expected version = 1 and a services table")
+	}
+	for service, value := range services {
+		fields, ok := value.(map[string]any)
+		if !ok || len(fields) != 4 {
+			return nil, fmt.Errorf("invalid fields for service %q", service)
+		}
+		project, projectOK := fields["project"].(string)
+		container, containerOK := fields["container_name"].(string)
+		uid, uidOK := fields["owner_uid"].(int64)
+		ip, ipOK := fields["ipv4"].(string)
+		if !projectOK || !containerOK || !uidOK || uid <= 0 || uid >= int64(^uint32(0)) || !ipOK {
+			return nil, fmt.Errorf("invalid fields for service %q", service)
+		}
+		addr, err := netip.ParseAddr(ip)
+		if err != nil {
+			return nil, fmt.Errorf("invalid IPv4 address for service %q: %w", service, err)
+		}
+		entry := Registration{Project: project, OwnerUID: uint32(uid), ContainerName: container, IPv4: addr}
+		if err := entry.validate(service); err != nil {
+			return nil, err
+		}
+		if err := checkRegistrationConflict(entries, service, entry); err != nil {
+			return nil, err
+		}
+		entries[service] = entry
+	}
+	return entries, nil
+}
+
+func checkRegistrationConflict(entries map[string]Registration, service string, entry Registration) error {
+	for name, other := range entries {
+		if name == service {
+			continue
+		}
+		if other.IPv4 == entry.IPv4 || other.OwnerUID == entry.OwnerUID && other.ContainerName == entry.ContainerName {
+			return fmt.Errorf("service %q conflicts with the IPv4 address or container of service %q", service, name)
+		}
+	}
+	return nil
+}
+
+func (store *serviceStore) saveRegistry() error {
+	services := make(map[string]map[string]any, len(store.entries))
+	for name, entry := range store.entries {
+		services[name] = map[string]any{
+			"project": entry.Project, "owner_uid": entry.OwnerUID, "container_name": entry.ContainerName, "ipv4": entry.IPv4.String(),
+		}
+	}
+	encoder, err := viper.NewCodecRegistry().Encoder("toml")
+	if err != nil {
+		return err
+	}
+	data, err := encoder.Encode(map[string]any{"version": serviceVersion, "services": services})
+	if err != nil {
+		return fmt.Errorf("encode service registry: %w", err)
+	}
+	if err := atomicfile.Write(store.registryRoot, registryFile, data, 0o600, true); err != nil {
+		return fmt.Errorf("write service registry: %w", err)
+	}
+	return nil
+}
+
+func (store *serviceStore) saveAttachments() error {
+	data, err := json.Marshal(store.attachments)
+	if err != nil {
+		return fmt.Errorf("encode attachments: %w", err)
+	}
+	if err := atomicfile.Write(store.runtimeRoot, attachmentsFile, data, 0o600, true); err != nil {
+		return fmt.Errorf("write attachments: %w", err)
+	}
+	return nil
+}

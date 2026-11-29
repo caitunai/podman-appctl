@@ -11,7 +11,7 @@ import (
 func newInitCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "init",
-		Short: "Initialize the host bridge and IPv4 forwarding",
+		Short: "Initialize the host bridge, IPv4 forwarding, and supported DNS listener",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			if err := network.Initialize(command.Context(), command.ErrOrStderr()); err != nil {

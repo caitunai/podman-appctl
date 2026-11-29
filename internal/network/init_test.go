@@ -42,6 +42,7 @@ func expectInspection(links, routes, forwarding string) []expectedCommand {
 func testHostNetwork() config.HostNetwork {
 	return config.HostNetwork{
 		Bridge:       "br-app",
+		BridgeGroup:  config.DefaultBridgeGroup,
 		Subnet:       netip.MustParsePrefix("10.201.1.0/24"),
 		Gateway:      netip.MustParsePrefix("10.201.1.1/24"),
 		LANInterface: "ens18",
@@ -132,5 +133,21 @@ func TestInitializeHostNetwork(t *testing.T) {
 				t.Errorf("initialize returned %v, want %q", err, test.want)
 			}
 		})
+	}
+}
+
+func TestInitializeWithConfiguredBridgeGroup(t *testing.T) {
+	host := testHostNetwork()
+	host.BridgeGroup = 3200
+	commands := expectInspection("["+lanLink+"]", baseRoutes, "1")
+	commands = append(commands,
+		expectedCommand{invocation: "ip link add name br-app group 3200 type bridge"},
+		expectedCommand{invocation: "ip -4 address add 10.201.1.1/24 broadcast + dev br-app"},
+		expectedCommand{invocation: "ip link set dev br-app up"},
+	)
+	ready := strings.Replace(bridgeReady, "1095782478", "3200", 1)
+	commands = append(commands, expectInspection("["+lanLink+","+ready+"]", bridgeRoutes, "1")...)
+	if err := initialize(t.Context(), host, expectCommands(t, commands)); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -30,6 +30,10 @@ func TestValidateHostFile(t *testing.T) {
 		{"unknown host field", validHostTOML + `old_setting = "value"`, "old_setting"},
 		{"non-string interface", strings.Replace(validHostTOML, `"ens18"`, "18", 1), "host.lan_interface must be a string"},
 		{"bridge name template", strings.Replace(validHostTOML, `"br-app"`, `"br-%d"`, 1), "host.bridge must be a fixed name"},
+		{"bridge group cannot be zero", validHostTOML + "bridge_group = 0\n", "host.bridge_group must be between"},
+		{"veth group out of range", validHostTOML + "veth_group = 2147483648\n", "host.veth_group must be between"},
+		{"veth group must be integer", validHostTOML + `veth_group = "32"`, "host.veth_group must be an integer"},
+		{"invalid veth prefix", validHostTOML + `veth_prefix = "eth0"`, "host.veth_prefix must contain"},
 		{"gateway is broadcast", strings.Replace(validHostTOML, `"10.201.1.1"`, `"10.201.1.255"`, 1), "usable address inside host.subnet"},
 		{"LAN address overlaps", strings.Replace(validHostTOML, `"172.17.37.116"`, `"10.201.1.20"`, 1), "host.lan_address must be outside host.subnet"},
 	}
@@ -50,6 +54,44 @@ func TestValidateHostFile(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("Validate returned %v, want an error containing %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestLoadHostInterfaceSettings(t *testing.T) {
+	fields := hostSettings{
+		Subnet:       "10.201.1.0/24",
+		Gateway:      "10.201.1.1",
+		LANInterface: "ens18",
+		LANAddress:   "172.17.37.116",
+	}
+	generated, _ := renderTemplate(fields)
+	tests := []struct {
+		name        string
+		contents    string
+		bridgeGroup uint32
+		vethGroup   uint32
+		vethPrefix  string
+	}{
+		{"legacy file", validHostTOML, 1095782478, 1095782486, "ap"},
+		{"generated template", string(generated), 1095782478, 1095782486, "ap"},
+		{"configured values", validHostTOML + "bridge_group = 3200\nveth_group = 3201\nveth_prefix = \"V2\"\n", 3200, 3201, "V2"},
+		{"single override", validHostTOML + "veth_group = 3201\n", 1095782478, 3201, "ap"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(path, []byte(test.contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			host, err := loadHost(path, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if host.BridgeGroup != test.bridgeGroup || host.VethGroup != test.vethGroup || host.VethPrefix != test.vethPrefix {
+				t.Fatalf("interface settings = %d, %d, %q, want %d, %d, %q",
+					host.BridgeGroup, host.VethGroup, host.VethPrefix, test.bridgeGroup, test.vethGroup, test.vethPrefix)
 			}
 		})
 	}

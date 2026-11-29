@@ -19,10 +19,13 @@ func loggedCommands(log io.Writer) commandRunner {
 }
 
 func runCommand(ctx context.Context, log io.Writer, name string, args ...string) ([]byte, error) {
-	command := exec.CommandContext(ctx, name, args...)
+	return runProcess(log, exec.CommandContext(ctx, name, args...))
+}
+
+func runProcess(log io.Writer, command *exec.Cmd) ([]byte, error) {
 	var invocation strings.Builder
 	fmt.Fprintf(&invocation, "%q", command.Path)
-	for _, arg := range args {
+	for _, arg := range command.Args[1:] {
 		fmt.Fprintf(&invocation, " %q", arg)
 	}
 	if _, err := fmt.Fprintln(log, "$ "+invocation.String()); err != nil {

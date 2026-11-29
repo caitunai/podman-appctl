@@ -44,33 +44,45 @@ go build -o appnet .
 
 | 命令 | 调用方和时机 | 成功条件 |
 | --- | --- | --- |
-| `appnet config` | 管理员以 root 身份在首次安装或更新 Appnet 后调用。 | 按指定模式写入当前版本的 TOML 模板并显示生成路径。已有配置需要备份时，同时显示备份路径。 |
+| `appnet config` | 管理员以 root 身份在首次安装或更新 Appnet 后调用。 | 按指定模式处理 TOML 和容器解析文件，输出生成路径及备份路径。 |
 | `appnet config validate [file]` | 管理员在修改配置或升级前调用。以当前调用者权限读取文件，省略 `file` 时检查 `/etc/appnet/config.toml`。 | TOML 可解析，配置版本受支持，宿主机字段和地址符合约定。只读校验文件，适用于宿主机网络尚未初始化时。 |
-| `appnet init` | 管理员以 root 身份首次执行，开机时由 systemd 系统服务再次调用。读取本机配置，创建并启用 bridge、设置网关地址及前缀、启用 IPv4 转发，最后检查宿主机网络。 | 本机网络具备容器接网条件。重复执行沿用已符合配置的资源，遇到网段冲突或不归 Appnet 管理的同名接口时报告错误。 |
+| `appnet init` | 管理员以 root 身份首次执行，开机时由 systemd 系统服务再次调用。创建并启用 bridge、配置网关和 IPv4 转发，验证宿主机网络。宿主机使用 systemd-resolved 的 stub 时，配置网关 DNS 监听。 | 本机网络具备容器接网条件。重复执行沿用已就绪的资源和 DNS 监听，遇到网段、接口或监听冲突时报告错误。 |
 | `appnet install service` | 管理员以 root 身份安装宿主机初始化服务时调用。 | 创建 `/etc/systemd/system/appnet.service` 并打印手动操作步骤。已有 unit 时停止并保留原文件。 |
 | `appnet check` | 系统服务或管理员调用。只读检查宿主机配置、内网网卡、bridge、网关和 IPv4 转发。 | 宿主机网络条件已具备。防火墙和真实业务连通性由验收测试确认。 |
-| `appnet attach <service>` | 在 `podman init` 成功后、应用启动前调用。首次部署由管理员提供登记参数，日常启动由 `www` 通过受限入口按服务标识接网。 | 当前容器的 veth、固定 IP 和默认路由已就绪。首次调用同时保存服务登记。重复或中途失败时保护既有登记和资源。 |
-| `appnet detach <service>` | `www` 通过受限入口，在应用停止或启动中断后调用。管理员永久下线服务时使用 `--remove`。 | 已停用且归属明确的网络资源已清理。`--remove` 在清理成功后删除服务登记。 |
+| `appnet attach <service>` | 在 `podman init` 成功后、应用启动前调用。首次部署由管理员提供登记参数，日常启动由 `www` 通过受限入口按服务标识接网。 | 当前容器的 veth、固定 IP 和默认路由已就绪，`<service>.internal` 已写入宿主机 hosts。首次调用同时保存服务登记。 |
+| `appnet detach <service>` | `www` 通过受限入口，在应用停止或启动中断后调用。管理员永久下线服务时使用 `--remove`。 | 已停用且归属明确的网络资源及服务域名已清理。`--remove` 在清理成功后删除服务登记。 |
 | `appnet status` | 管理员在部署后或排查故障时调用。可按本机项目或服务筛选。 | 只读显示选中服务的容器状态与接网状态。 |
 
 接网和清理的唯一位置参数 `<service>` 对应本机服务登记中的唯一标识。Cobra 提供 `--help`，各子命令通过 `RunE` 返回错误。成功退出码为 `0`，参数错误、权限错误及检查或操作失败返回非零退出码。错误信息包含失败环节，涉及容器时标记服务标识，供 systemd 写入 journal。等待超时和重试由 systemd 单元控制。
 
 ### 配置生成、校验与备份
 
-`appnet config` 使用通过 `//go:embed` 打包的 [TOML 模板](internal/config/config.default.toml)。模板记录配置格式版本 `version = 1`、默认 bridge 和宿主机网络字段。首次生成、生成新版样例和覆盖均使用本机探测预填网络默认值。管理员确认并补齐参数后运行 `appnet config validate`，再通过 `appnet init` 应用宿主机网络。配置生成、覆盖和恢复的范围限于 `/etc/appnet/config.toml`。参考 [Go embed 文档](https://pkg.go.dev/embed)。
+`appnet config` 使用通过 `//go:embed` 打包的 [TOML 模板](internal/config/config.default.toml)。模板记录配置格式版本 `version = 1`、默认 bridge 和宿主机网络字段。首次生成、生成新版样例和覆盖均使用本机探测预填网络默认值。管理员确认并补齐参数后运行 `appnet config validate`，再通过 `appnet init` 应用宿主机网络。容器的解析文件使用与 TOML 相同的备份和生成模式。参考 [Go embed 文档](https://pkg.go.dev/embed)。
 
 优先采用本机主路由表中优先级最高的可用 IPv4 默认出口。没有可用默认路由时，仅在恰好一张可用物理网卡具备 IPv4 地址时采用该网卡。遇到同优先级多出口或网卡有多个可用地址时，命令提示需要手动填写的字段。容器子网优先复用可确认的 `br-app` 子网和网关，否则以本机内网 IP 的末段为起点，在 `10.201.0.0/16` 中选择一个与本机接口和已知路由无重叠的 `/24`，默认网关为子网内第一个可用地址。管理员需确认各宿主机使用不同子网，并按最终子网填写服务固定 IP 和防火墙映射。
 
+`[host]` 支持以下可选字段。已有 `version = 1` 的配置省略这些字段时使用默认值，原有 `bridge` 字段仍可指定宿主机 bridge 名称。
+
+| 字段 | 默认值 | 用途 |
+| --- | --- | --- |
+| `bridge_group` | `1095782478` | 宿主机 bridge 的接口组。`init` 和 `check` 使用它核对归属。 |
+| `veth_group` | `1095782486` | Appnet 新建的宿主机端 veth 的接口组。两个组号都使用 `1` 到 `2147483647` 的整数。 |
+| `veth_prefix` | `"ap"` | 新建宿主机端 veth 的名称前缀，后面追加 12 位随机字符。前缀为 1 到 3 个 ASCII 字母或数字，以字母开头。 |
+
+当其他工具会按组号或名称前缀批量管理接口时，可在本机配置中选择不同的值。已经存在的 bridge 若更改组号，应由管理员在维护窗口确认归属后调整其接口组，再运行 `sudo appnet check`。已有 veth 保留创建时的组号和名称，`detach` 按运行时记录校验后清理。更改 `veth_group` 后，停止容器并清理旧 veth，再按正常启动流程重新接网。更改 `veth_prefix` 只影响下次新建的 veth。需要回滚时恢复原来的配置，并把已调整的 bridge 组号一并恢复。参考 [Linux 接口组](https://man7.org/linux/man-pages/man8/ip-link.8.html)。
+
 | 调用方式 | 行为 |
 | --- | --- |
-| `appnet config` | 首次安装时创建 `/etc/appnet/config.toml`。如果文件已存在，返回错误并提示使用显式选项。 |
-| `appnet config --new` | 在同一目录生成独立的 `config.new.<时间戳>.toml`，供比对和手动修改。已有生效配置时先备份，然后生成样例，生效配置保持原样。 |
-| `appnet config --overwrite` | 显式重置。先备份已有配置，再用本版本模板原子替换 `/etc/appnet/config.toml`。重置后填写本机参数并校验。 |
+| `appnet config` | 首次安装时创建 `/etc/appnet/config.toml` 和 `/etc/appnet/resolv.conf`。已有 TOML 且仅缺少解析文件时，只补建解析文件。两个文件都存在时，返回错误并提示使用显式选项。 |
+| `appnet config --new` | 先备份已有的 `config.toml` 和 `resolv.conf`，再生成独立的 `config.new.<时间戳>.toml` 和 `resolv.new.<时间戳>.conf`。生效文件保持原样。 |
+| `appnet config --overwrite` | 先备份已有的 `config.toml` 和 `resolv.conf`，再用默认值逐个原子替换。已有 TOML 时可以补建缺失的解析文件。重置后核对本机参数和 DNS。 |
 | `appnet config validate [file]` | 使用与网络命令相同的配置解码和校验规则。输入按 TOML 解析，包括采用备份后缀的文件。只报告文件本身的错误，并在配置格式版本不受支持时提示支持的版本。 |
 
-两个选项互斥。备份保留原文件内容，命名为 `config.toml.bak.<时间戳>`。备份和样例预设使用 UTC RFC3339 时间戳，遇到同秒重名时追加短后缀。文件使用独占创建，由 root 持有，权限为 `0600`。备份或新文件写入失败时中止并报告原因，保留原生效配置。已成功创建的备份供管理员恢复。
+两个选项互斥。备份保留原文件内容，分别命名为 `config.toml.bak.<时间戳>` 和 `resolv.conf.bak.<时间戳>`。备份和样例使用 UTC RFC3339 时间戳，遇到同秒重名时追加短后缀。TOML、备份和样例由 root 持有，权限为 `0600`。覆盖前完成两份已有文件的备份。若替换 TOML 失败，命令尝试恢复此前的解析文件，并保留备份供管理员恢复。
 
-常规升级先用 `--new` 生成新版样例，填入本机参数并用 `validate` 校验，确认已备份当前生效配置后再替换。回滚时先校验选中的备份，再由管理员将其内容写入同目录的临时文件并原子换回生效路径。配置替换后用 `appnet check` 核对宿主机现状。涉及网段或网关变更时，按宿主机网络迁移处理。
+解析文件默认以同次生成的 bridge 网关预填 `nameserver`。普通 `config` 为已有 TOML 补建解析文件时，则使用生效 TOML 中的 `host.gateway`。无法确定网关时生成带注释的占位内容，并提示管理员填入容器可达的 DNS 地址。生效的 `/etc/appnet/resolv.conf` 由 root 持有，权限为 `0644`，存放目录默认权限为 `0711`，供 rootless Podman 按已知路径读取。生成生效文件时，命令会检查现有目录是否有其他文件会因补充遍历权限而暴露。
+
+常规升级先用 `--new` 生成新版样例，填写本机参数及 DNS，使用 `config validate` 校验 TOML，确认已备份当前生效配置后再替换。回滚时先校验 TOML 备份，再由管理员将两份备份分别写入同目录的临时文件并原子换回生效路径，恢复 TOML 的 `0600` 和解析文件的 `0644` 权限。配置替换后用 `appnet check` 核对宿主机现状。涉及网段或网关变更时，按宿主机网络迁移处理。
 
 验证 `config` 时，用户可先在选定的 Linux 环境中以普通用户运行 `go test ./...`。测试使用临时目录检查配置生成、备份、覆盖和文件校验。也可执行 `go run . config --help`，确认显示 `validate`、`--new` 和 `--overwrite`。写入实际 `/etc/appnet/` 配置的验收由管理员在试点主机上执行，需要撤回时按上述备份恢复流程操作。
 
@@ -81,11 +93,19 @@ go build -o appnet .
 | 操作 | 行为 |
 | --- | --- |
 | `appnet attach <service> --project <project> --owner-uid <uid> --container-name <name> --ipv4 <ip>` | 管理员在 rootless 容器初始化后调用。四个登记参数一起提供，校验地址和容器身份，成功接网后写入登记。重复提交相同登记可安全重试。同一服务标识已有不同参数时返回冲突错误。 |
-| `appnet attach <service>` | 日常重启或重建时由服务启动流程调用，使用登记中的固定 IP 和容器身份。 |
-| `appnet detach <service>` | 容器停止或启动失败后清理已停用的 veth 等运行时资源，保留登记和 IP 分配。 |
+| `appnet attach <service>` | 日常重启或重建时由服务启动流程调用，使用登记中的固定 IP 和容器身份，接网后将 `<service>.internal` 写入宿主机 `/etc/hosts`。 |
+| `appnet detach <service>` | 容器停止或启动失败后清理已停用的 veth 等运行时资源和该服务的 Appnet 域名记录，保留登记和 IP 分配。 |
 | `appnet detach <service> --remove` | 管理员永久下线服务时调用。先撤销该服务相关的宿主机端口映射并停止容器。清理网络成功后删除登记并释放 IP。 |
 
 Appnet 串行校验和更新登记文件，并使用原子替换写入。首次接网或写入失败时回滚本次新增的网络资源，保留已有登记。普通启停入口只接受已授权的服务标识，登记新服务或永久删除登记使用管理员入口。需要更换固定 IP 或容器名时，管理员先按下线流程清理旧登记，再登记新参数。
+
+`attach` 使用以 `--network=none` 创建、已执行 `podman init` 且尚未启动的容器。此时 `podman inspect` 报告 `initialized`、网络模式 `none` 以及大于 `0` 的 PID。Appnet 以登记的部署 UID 查询本机 Podman，校验容器网络命名空间的归属，再通过已打开的描述符配置容器的 `eth0`。`detach` 清理前要求容器已停止且 Podman 报告 PID 为 `0`，或容器已移除。启动中断时先完成 Podman 清理，再清理 Appnet 网络。运行时归属记录存放在 `/run/appnet/attachments.json`，用于中断重试和识别旧 veth。持久登记仍使用 TOML。
+
+登记和永久移除从管理员 root 入口执行。拥有完整 sudo 权限的管理员可用 `sudo env -u SUDO_UID /usr/local/bin/appnet attach demo --project example --owner-uid "$(id -u www)" --container-name demo --ipv4 10.201.55.20` 首次登记试点服务。请按服务器配置选择实际可用的固定 IP 和二进制路径。日常启停可在 sudoers 中按完整绝对路径和单个服务名分别授权 `attach demo` 与 `detach demo`，由 Appnet 核对调用者 UID；管理员入口和环境覆盖权限只给管理员。永久下线从同一管理员入口运行 `detach demo --remove`。
+
+成功时 stdout 只输出一行 `version: 1` 的 JSON 对象。固定字段为 `version`、`service`、`project`、`owner_uid`、`container_name`、`ipv4`、`attached` 和 `registration_removed`。可确认的接网信息另含 `container_id`、`bridge`、`cidr`、`gateway`、`host_interface` 和 `container_interface`。`detach` 中的这些可选字段指刚清理的接网，`ipv4` 仍表示登记中的固定地址。失败时返回非零退出码。`podman`、`ip` 和 `nsenter` 的执行命令、输出和退出状态以及 Appnet 诊断都写入 stderr。
+
+验收时用一项试点服务检查首次接网、启动前重复接网、停止后的重复清理和保留固定 IP。把 stdout 重定向到文件时，预期只有一行 JSON，系统命令日志仍可从 stderr 查看。需要回滚时先停止试点容器，再用 `detach` 清理；确认永久下线后由管理员运行 `detach --remove`。参考 [Podman inspect](https://docs.podman.io/en/v5.4.2/markdown/podman-container-inspect.1.html)、[Linux 命名空间所有者](https://man7.org/linux/man-pages/man2/NS_GET_OWNER_UID.2const.html) 和 [nsenter](https://man7.org/linux/man-pages/man1/nsenter.1.html)。
 
 ### 项目与服务状态
 
@@ -140,9 +160,9 @@ MySQL、持久化 Redis 的地址固定到实际承载数据的实例。使用�
 
 ### 宿主机网络
 
-`appnet init` 根据 `/etc/appnet/config.toml` 建立配置指定的 bridge。变更前确认内网网卡已启用并拥有配置指定的 IPv4 地址，同时检查本机接口地址和 IPv4 路由是否与容器子网重叠。创建 bridge 时将接口组设为 Appnet 保留的 `1095782478`，后续据此识别自己创建的 bridge。遇到同名的外部接口或配置冲突时停止，由管理员处理。参考 [Linux bridge 接口配置](https://man7.org/linux/man-pages/man8/ip-link.8.html)。
+`appnet init` 根据 `/etc/appnet/config.toml` 建立配置指定的 bridge。变更前确认内网网卡已启用并拥有配置指定的 IPv4 地址，同时检查本机接口地址和 IPv4 路由是否与容器子网重叠。创建 bridge 时使用配置中的 `bridge_group`，后续据此核对归属。遇到同名的外部接口或配置冲突时停止，由管理员处理。参考 [Linux bridge 接口配置](https://man7.org/linux/man-pages/man8/ip-link.8.html)。
 
-初始化只补齐缺少的 bridge、网关、接口启用状态和 IPv4 转发，并在变更后重新查询确认结果。已完成的步骤可在中断后继续复用。稳定状态下重复执行只读取状态。调用 `ip` 和 `sysctl` 时会将命令参数、子进程的标准输出和标准错误以及退出状态写到 Appnet 的标准错误，systemd 会收集到 journal。
+初始化补齐缺少的 bridge、网关、接口启用状态和 IPv4 转发，并在变更后重新查询确认结果。已完成的步骤可在中断后继续复用。稳定状态下重复执行只读取状态。调用 `ip`、`sysctl`、`systemctl` 和 `ss` 时会将命令参数、子进程的标准输出和标准错误以及退出状态写到 Appnet 的标准错误，systemd 会收集到 journal。
 
 在试点主机运行 `sudo appnet check`，可只读验证生效配置、内网网卡和地址、bridge 归属和启用状态、网关、直连路由、子网冲突以及 IPv4 转发。使用配置命令默认生成的文件时，需要对应的读取权限。查询命令和结果写入标准错误。条件齐备时，标准输出显示 `Host network is ready`，退出码为 `0`。条件缺失或冲突时，命令说明原因并返回非零退出码。尚未接入 veth 的空 bridge 可以通过检查。
 
@@ -153,6 +173,20 @@ MySQL、持久化 Redis 的地址固定到实际承载数据的实例。使用�
 系统启动时，unit 在 `network-online.target` 之后执行 `appnet init`。如果 Appnet 依赖 `nftables.service` 加载防火墙规则，启用前在 `[Unit]` 中加入 `Requires=nftables.service` 和 `After=nftables.service`。unit 使用 `Type=oneshot` 和 `RemainAfterExit=yes` 表示初始化成功，失败时按间隔重试。就绪只依赖本机，另一台主机或数据库暂时离线时，本机容器仍能启动。参考 [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)。
 
 SNAT、DNAT 和放行规则由现有防火墙统一加载和持久化。验收包括防火墙重载后的实际转发，以及 SSH 等宿主机服务仍可访问。
+
+### 容器 DNS
+
+只有 `/etc/resolv.conf` 指向 `/run/systemd/resolve/stub-resolv.conf` 时，`appnet init` 才写入 `/etc/systemd/resolved.conf.d/60-appnet-dns.conf`。文件由 Appnet 管理，使用 `DNSStubListenerExtra` 在 `host.gateway` 的 IPv4 地址监听 UDP 和 TCP 53。其他主机解析模式沿用现有 DNS，由管理员在 `/etc/appnet/resolv.conf` 中填写容器可达的地址。宿主机防火墙如有限制，应允许容器通过 bridge 访问网关的 UDP 和 TCP 53。参考 [systemd-resolved 监听配置](https://www.freedesktop.org/software/systemd/man/latest/resolved.conf.html#DNSStubListenerExtra=)。
+
+首次写入、网关配置变更或监听缺失时，`init` 执行 `systemctl restart systemd-resolved.service`，并核对网关上的两个监听都属于该服务。若重启失败或端口未就绪，`init` 返回错误并保留 drop-in，便于重试。开机或重复执行时，如果 drop-in 和监听已就绪，只查询状态。管理员的其他 resolved 设置可写入独立的 drop-in。
+
+`attach` 接网成功后将 `<service>.internal` 指向登记的容器 IPv4，例如 `appnet-http-test.internal` 指向 `10.201.55.20`。Appnet 在宿主机的 `/etc/hosts` 中标记自己的记录，原子更新文件并保留管理员的其他条目。`detach` 仅删除对应服务的 Appnet 记录。`init` 清理缺少匹配接网记录的 Appnet 域名，避免异常重启后保留上次的容器地址。同一宿主机上的容器通过网关的 systemd-resolved 监听解析这些名字，使用其默认的 `ReadEtcHosts=yes` 即可。修改 hosts 后 systemd-resolved 会自动读取变化。跨主机访问继续使用对端宿主机发布的内网地址和端口。参考 [systemd-resolved 的 hosts 说明](https://www.freedesktop.org/software/systemd/man/latest/systemd-resolved.service.html#Synthetic%20Records)。
+
+新登记的服务名需能组成 DNS 主机名。每段最多 63 个字符，由 ASCII 字母、数字和段内连字符组成，允许以点分段。旧登记中不符合要求的服务仍可接网，并在 stderr 提示未发布域名。若管理员条目或另一服务已使用同名域名，`attach` 报告冲突并保留原条目。此功能在 `/etc/hosts` 是可原子替换的 root 所有普通文件时使用。
+
+由管理员在试点主机运行 `sudo appnet init`，使用 `sudo ss -lntup 'sport = :53'` 确认网关地址上同时有 UDP 和 TCP 监听，然后从已接网的容器查询实际业务域名。再次运行 `sudo appnet init`，预期日志中没有 DNS 服务重启命令。已启用 `appnet.service` 的试点主机在计划重启后，应恢复同一网关的监听和容器解析。如需撤回自动配置，先停用调用该功能的自动初始化，删除 `/etc/systemd/resolved.conf.d/60-appnet-dns.conf` 并手动重启 `systemd-resolved`。容器改用其他可达的 DNS 地址后重新验证解析。
+
+验证服务记录时，以原部署用户重建或重新启动测试容器并按正常流程执行 `attach`。在宿主机上运行 `dig @10.201.55.1 appnet-http-test.internal A +short`，预期返回 `10.201.55.20`。停止容器并执行 `detach` 后，再查询时应不再返回该 Appnet 地址。回滚到不维护 hosts 的旧版二进制前，先使用新版 `detach` 清理测试记录，或由管理员删除相应的 `# Appnet managed service` 行。
 
 ### Rootless 容器启动
 
@@ -165,13 +199,13 @@ SNAT、DNAT 和放行规则由现有防火墙统一加载和持久化。验收�
 
 内核网络资源由宿主机启动配置及容器启动流程重建。容器停止后通过 `appnet detach <service>` 清理归属明确的运行时资源。容器重启或替换时依据持久登记对新 netns 重新接网。重复启动或接网中断后重试，应能处理本服务残留的 veth，避免重复接口或误清理仍在使用的资源。应用连接远端依赖的重试由应用或其 systemd 服务管理。
 
-验收时从容器内使用实际业务域名查询和建连。若默认解析配置不可用，可给试点容器只读挂载一份指向可达内网 DNS 的 `resolv.conf`。`--network=none` 与 Podman 的 `--dns` 参数互斥。
+使用 `--network=none` 创建容器时，加上 `-v /etc/appnet/resolv.conf:/etc/resolv.conf:ro`。以部署用户身份用 `test -r /etc/appnet/resolv.conf` 确认能读取文件，再按正常接网流程启动容器并测试实际业务域名。使用 bridge 网关作为 DNS 地址时，先确认网关上的 DNS 监听已就绪。若需撤回此配置，在重建容器时去掉该挂载。`--network=none` 与 Podman 的 `--dns` 参数互斥。
 
 参考 [systemd linger](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)、[Quadlet 的启动依赖](https://docs.podman.io/en/v5.4.2/markdown/podman-systemd.unit.5.html#implicit-network-dependencies)、[Podman 的手工接网示例](https://containers.github.io/podman.io_old/old/community/meeting/notes/2021-10-05/Podman-Rootless-Networking.pdf#page=7) 和 [Podman DNS 参数](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html#dns-ipaddr)。
 
 ### 配置与权限
 
-- `/etc/appnet/config.toml` 由 root 管理。`[host]` 记录 `bridge`、`subnet`、`gateway`、`lan_interface` 和 `lan_address`。使用独立的 Viper 实例读取固定路径并用 `UnmarshalExact` 拒绝未知字段。`config validate` 仅校验宿主机配置。参考 [Viper UnmarshalExact](https://pkg.go.dev/github.com/spf13/viper#Viper.UnmarshalExact)。
+- `/etc/appnet/config.toml` 由 root 管理。`[host]` 记录 bridge、子网、网关、内网网卡和地址，以及可选的接口组号和 veth 命名前缀。使用独立的 Viper 实例读取固定路径并用 `UnmarshalExact` 拒绝未知字段。`config validate` 仅校验宿主机配置。参考 [Viper UnmarshalExact](https://pkg.go.dev/github.com/spf13/viper#Viper.UnmarshalExact)。
 - `/var/lib/appnet/services.toml` 由 Appnet 以 root 身份维护，文件权限为 `0600`，使用独立的格式版本 `version = 1`。部署时校验固定 IP 属于宿主机容器子网，并检查地址和容器身份冲突。新增端口发布时，由管理员核对宿主机监听和已有映射。
 - `appnet init` 只由管理员或 root 系统单元执行。首版可通过 `sudoers` 按命令及服务标识授权 `attach` 和 `detach`。特权入口核对实际调用方 UID、容器身份和当前 netns，明确排除宿主机 netns。接网使用已验证并打开的 netns 句柄，操作限于配置中的 bridge 和本服务拥有的 veth。
 - 清理前根据 `/run/appnet/` 的记录和当前系统状态重新校验资源归属，避免旧容器的清理操作影响新容器。

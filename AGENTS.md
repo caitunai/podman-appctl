@@ -9,10 +9,11 @@
 - Cobra 命令负责参数、帮助和退出状态，网络逻辑放在独立的 `internal/` 包。用 `RunE` 返回错误。用 `go.mod` 明确最低 Go 版本和依赖版本，并保存 `go.sum`。
 - 使用 `github.com/spf13/viper` 读取 TOML。`/etc/appnet/config.toml` 只保存宿主机配置，防火墙规则由宿主机管理。Appnet 在部署时维护 root 所有的 `/var/lib/appnet/services.toml`，存储项目、部署 UID、容器名和固定 IP。校验两类文件的格式版本、必填字段和地址，并拒绝未知字段。
 - 首版命令为 `config`、`init`、`install service`、`check`、`attach <service>`、`detach <service>` 和 `status`。配置生成、备份和覆盖由 root 执行。已有配置时，`--new` 先备份再生成独立样例，`--overwrite` 先备份再原子替换。备份或写入失败时保留原配置。
-- `config validate [file]` 是只读子命令，只校验宿主机配置。省略文件时检查 `/etc/appnet/config.toml`，指定文件时以调用者自身权限检查候选配置或备份。模板记录配置格式版本 `version = 1`，配置命令的写入范围限于宿主机配置及其备份和样例。
-- `init` 由 root 执行，负责创建 bridge、配置网关及启用 IPv4 转发，首次部署和系统启动复用同一路径。`check` 只读。初始化、接网和清理都应支持安全重试。容器生命周期由 systemd 管理，SNAT 和 DNAT 由宿主机持久化配置管理。
-- `install service` 由 root 创建 `/etc/systemd/system/appnet.service`，保留已有 unit。创建后输出逐步操作说明，`systemctl` 和 `journalctl` 命令由管理员手动执行。
-- 首次部署时，管理员通过 `attach` 提供登记参数，接网成功后写入服务登记。普通 `attach` 读取登记，普通 `detach` 只清理运行时网络。永久下线由管理员调用 `detach --remove`，清理成功后删除登记并释放 IP。登记更新须串行化和原子写入。
+- `config validate [file]` 是只读子命令，只校验宿主机配置。省略文件时检查 `/etc/appnet/config.toml`，指定文件时以调用者自身权限检查候选配置或备份。`config` 管理 TOML 和容器用的 `/etc/appnet/resolv.conf`，`--new` 备份已有文件并生成两份独立样例，`--overwrite` 先备份再替换生效文件。解析文件默认使用对应的 bridge 网关地址，供 rootless Podman 只读挂载。TOML 模板记录配置格式版本 `version = 1`。
+- `init` 由 root 执行，负责创建 bridge、配置网关及启用 IPv4 转发，首次部署和系统启动复用同一路径。仅在宿主机的 `/etc/resolv.conf` 指向 `/run/systemd/resolve/stub-resolv.conf` 时，才维护 Appnet 自己的 systemd-resolved drop-in，让它在 bridge 网关监听 UDP 和 TCP 53。配置变更或监听缺失时重启 `systemd-resolved` 并验证监听，已就绪时跳过重启。`check` 只读。初始化、接网和清理都应支持安全重试。容器生命周期由 systemd 管理，SNAT 和 DNAT 由宿主机持久化配置管理。
+- `install service` 由 root 创建 `/etc/systemd/system/appnet.service`，保留已有 unit。创建后打印由管理员手动执行的 `systemctl` 和 `journalctl` 操作步骤。
+- 首次部署时，管理员通过 `attach` 提供登记参数，接网成功后写入服务登记。普通 `attach` 读取登记，并在宿主机 `/etc/hosts` 中发布 `<service>.internal` 对应的容器 IPv4。普通 `detach` 清理运行时网络及该服务的 Appnet 域名记录，保留登记和 IP。永久下线由管理员调用 `detach --remove`，清理成功后删除登记并释放 IP。登记和 hosts 更新须串行化和原子写入。只能修改带 Appnet 标记的对应记录。`init` 清理没有对应运行时接网记录的 Appnet 域名。
+- `attach` 和 `detach` 成功时在 stdout 输出一行版本化的 JSON 网络信息。系统命令、命令执行结果和诊断写入 stderr。
 - `status` 为本机只读查询。无参数列出本机已登记的全部服务，`--project <project>` 列出该项目的全部本机服务，`status <service>` 查询单项。状态查询保留停止或尚未创建的服务，并分别报告容器状态和接网状态。
 - 把特权操作限定在授权的服务和资源内。核对实际调用方 UID、容器身份及当前 netns，操作经过验证的 netns 句柄。日常接网和清理只接受已授权的服务标识。登记参数和 `--remove` 仅供管理员入口使用。
 

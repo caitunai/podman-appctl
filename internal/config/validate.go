@@ -3,9 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/spf13/viper"
@@ -14,6 +17,16 @@ import (
 
 const schemaVersion = 1
 
+const (
+	// DefaultBridgeGroup identifies bridges created with the original default settings.
+	DefaultBridgeGroup = 1095782478
+	// DefaultVethGroup identifies host veths created with the original default settings.
+	DefaultVethGroup  = 1095782486
+	defaultVethPrefix = "ap"
+)
+
+var vethPrefixPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,2}$`)
+
 type hostConfig struct {
 	Version int64        `mapstructure:"version"`
 	Host    hostSettings `mapstructure:"host"`
@@ -21,6 +34,9 @@ type hostConfig struct {
 
 type hostSettings struct {
 	Bridge       string `mapstructure:"bridge"`
+	BridgeGroup  int64  `mapstructure:"bridge_group"`
+	VethGroup    int64  `mapstructure:"veth_group"`
+	VethPrefix   string `mapstructure:"veth_prefix"`
 	Subnet       string `mapstructure:"subnet"`
 	Gateway      string `mapstructure:"gateway"`
 	LANInterface string `mapstructure:"lan_interface"`
@@ -30,6 +46,9 @@ type hostSettings struct {
 // HostNetwork contains the validated settings used by host network operations.
 type HostNetwork struct {
 	Bridge       string
+	BridgeGroup  uint32
+	VethGroup    uint32
+	VethPrefix   string
 	Subnet       netip.Prefix
 	Gateway      netip.Prefix
 	LANInterface string
@@ -77,24 +96,35 @@ func loadHost(path string, active bool) (HostNetwork, error) {
 		return HostNetwork{}, fmt.Errorf("host configuration %q must be owned by root and writable only by root", path)
 	}
 
-	loader := viper.NewWithOptions(viper.WithDecoderRegistry(hostTOMLRegistry{viper.NewCodecRegistry()}))
-	loader.SetConfigType("toml")
-	if err := loader.ReadConfig(file); err != nil {
-		return HostNetwork{}, fmt.Errorf("read TOML configuration %q: %w", path, err)
+	settings, err := decodeHostConfig(file, path)
+	if err != nil {
+		return HostNetwork{}, err
 	}
-
-	var config hostConfig
-	if err := loader.UnmarshalExact(&config); err != nil {
-		return HostNetwork{}, fmt.Errorf("decode host configuration %q: %w", path, err)
-	}
-	if config.Version != schemaVersion {
-		return HostNetwork{}, fmt.Errorf("configuration %q has unsupported version %d (supported version: %d)", path, config.Version, schemaVersion)
-	}
-	host, err := config.Host.network()
+	host, err := settings.Host.network()
 	if err != nil {
 		return HostNetwork{}, fmt.Errorf("validate host configuration %q: %w", path, err)
 	}
 	return host, nil
+}
+
+func decodeHostConfig(contents io.Reader, path string) (hostConfig, error) {
+	loader := viper.NewWithOptions(viper.WithDecoderRegistry(hostTOMLRegistry{viper.NewCodecRegistry()}))
+	loader.SetConfigType("toml")
+	loader.SetDefault("host.bridge_group", int64(DefaultBridgeGroup))
+	loader.SetDefault("host.veth_group", int64(DefaultVethGroup))
+	loader.SetDefault("host.veth_prefix", defaultVethPrefix)
+	if err := loader.ReadConfig(contents); err != nil {
+		return hostConfig{}, fmt.Errorf("read TOML configuration %q: %w", path, err)
+	}
+
+	var config hostConfig
+	if err := loader.UnmarshalExact(&config); err != nil {
+		return hostConfig{}, fmt.Errorf("decode host configuration %q: %w", path, err)
+	}
+	if config.Version != schemaVersion {
+		return hostConfig{}, fmt.Errorf("configuration %q has unsupported version %d (supported version: %d)", path, config.Version, schemaVersion)
+	}
+	return config, nil
 }
 
 type hostTOMLRegistry struct {
@@ -135,8 +165,15 @@ func (d hostTOMLDecoder) Decode(data []byte, values map[string]any) error {
 		if key != strings.ToLower(key) {
 			return fmt.Errorf("unknown field host.%s", key)
 		}
-		if _, ok := value.(string); !ok {
-			return fmt.Errorf("host.%s must be a string", key)
+		switch key {
+		case "bridge_group", "veth_group":
+			if _, ok := value.(int64); !ok {
+				return fmt.Errorf("host.%s must be an integer", key)
+			}
+		default:
+			if _, ok := value.(string); !ok {
+				return fmt.Errorf("host.%s must be a string", key)
+			}
 		}
 	}
 	return nil
@@ -152,6 +189,15 @@ func (h hostSettings) network() (HostNetwork, error) {
 	}
 	if strings.Contains(h.Bridge, "%") {
 		issues = append(issues, errors.New("host.bridge must be a fixed name without '%'"))
+	}
+	if h.BridgeGroup <= 0 || h.BridgeGroup > math.MaxInt32 {
+		issues = append(issues, errors.New("host.bridge_group must be between 1 and 2147483647"))
+	}
+	if h.VethGroup <= 0 || h.VethGroup > math.MaxInt32 {
+		issues = append(issues, errors.New("host.veth_group must be between 1 and 2147483647"))
+	}
+	if !vethPrefixPattern.MatchString(h.VethPrefix) {
+		issues = append(issues, errors.New("host.veth_prefix must contain one to three ASCII letters or digits and start with a letter"))
 	}
 
 	subnet, err := netip.ParsePrefix(h.Subnet)
@@ -188,6 +234,9 @@ func (h hostSettings) network() (HostNetwork, error) {
 	}
 	return HostNetwork{
 		Bridge:       h.Bridge,
+		BridgeGroup:  uint32(h.BridgeGroup),
+		VethGroup:    uint32(h.VethGroup),
+		VethPrefix:   h.VethPrefix,
 		Subnet:       subnet,
 		Gateway:      netip.PrefixFrom(gateway, subnet.Bits()),
 		LANInterface: h.LANInterface,

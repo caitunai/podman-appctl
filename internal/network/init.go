@@ -10,21 +10,21 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/caitunai/appnet/internal/config"
 )
 
-const (
-	// The kernel sets the interface group atomically when creating the bridge.
-	bridgeGroup    = "1095782478" // 0x4150504E (APPN)
-	ipv4Forwarding = "net.ipv4.ip_forward"
-)
+const ipv4Forwarding = "net.ipv4.ip_forward"
 
 type link struct {
+	Index    int      `json:"ifindex"`
+	Peer     int      `json:"link_index"`
 	Name     string   `json:"ifname"`
 	Group    string   `json:"group"`
 	Flags    []string `json:"flags"`
+	AltNames []string `json:"altnames"`
 	Master   string   `json:"master"`
 	LinkInfo struct {
 		Kind string `json:"info_kind"`
@@ -58,7 +58,7 @@ type hostReadiness struct {
 	forwarding   bool
 }
 
-// Initialize creates or completes the configured host network and verifies its state.
+// Initialize prepares the configured host network and the applicable DNS listener.
 func Initialize(ctx context.Context, log io.Writer) error {
 	if runtime.GOOS != "linux" {
 		return errors.New("initializing the host network requires Linux")
@@ -70,7 +70,21 @@ func Initialize(ctx context.Context, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return initialize(ctx, host, loggedCommands(log))
+	run := loggedCommands(log)
+	if err := initialize(ctx, host, run); err != nil {
+		return err
+	}
+	if err := pruneServiceHosts(); err != nil {
+		return fmt.Errorf("prune stale Appnet records in /etc/hosts: %w", err)
+	}
+	usesStub, err := usesResolvedStub("/etc/resolv.conf", "/run/systemd/resolve/stub-resolv.conf")
+	if err != nil || !usesStub {
+		return err
+	}
+	if err := initializeResolvedDNS(ctx, host.Gateway.Addr(), "/etc/systemd/resolved.conf.d", run); err != nil {
+		return fmt.Errorf("configure systemd-resolved DNS: %w", err)
+	}
+	return nil
 }
 
 func initialize(ctx context.Context, host config.HostNetwork, run commandRunner) error {
@@ -130,14 +144,20 @@ func inspectHost(ctx context.Context, run commandRunner) (hostState, error) {
 
 func (state hostState) assess(host config.HostNetwork) (hostReadiness, error) {
 	readiness := hostReadiness{forwarding: state.forwarding}
+	group := strconv.FormatUint(uint64(host.BridgeGroup), 10)
 	var lanReady bool
 	for _, iface := range state.links {
 		up := slices.Contains(iface.Flags, "UP")
 		if iface.Name == host.Bridge {
-			if iface.LinkInfo.Kind != "bridge" || iface.Group != bridgeGroup || iface.Master != "" {
+			if iface.LinkInfo.Kind != "bridge" || iface.Master != "" {
 				return hostReadiness{}, fmt.Errorf("interface %q is not a standalone Appnet bridge", host.Bridge)
 			}
+			if iface.Group != group {
+				return hostReadiness{}, fmt.Errorf("interface %q is not a standalone Appnet bridge: group is %q, expected %s", host.Bridge, iface.Group, group)
+			}
 			readiness.bridgeExists, readiness.bridgeUp = true, up
+		} else if slices.Contains(iface.AltNames, host.Bridge) {
+			return hostReadiness{}, fmt.Errorf("bridge name %q is already an alternative name of interface %q", host.Bridge, iface.Name)
 		}
 		for _, address := range iface.Addresses {
 			if address.Family != "inet" {
@@ -212,7 +232,8 @@ func (state hostState) assess(host config.HostNetwork) (hostReadiness, error) {
 func (readiness hostReadiness) initializationCommands(host config.HostNetwork) [][]string {
 	var steps [][]string
 	if !readiness.bridgeExists {
-		steps = append(steps, []string{"ip", "link", "add", "name", host.Bridge, "group", bridgeGroup, "type", "bridge"})
+		// The kernel sets the group atomically when creating the interface.
+		steps = append(steps, []string{"ip", "link", "add", "name", host.Bridge, "group", strconv.FormatUint(uint64(host.BridgeGroup), 10), "type", "bridge"})
 	}
 	if !readiness.gatewaySet {
 		steps = append(steps, []string{"ip", "-4", "address", "add", host.Gateway.String(), "broadcast", "+", "dev", host.Bridge})

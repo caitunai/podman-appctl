@@ -8,6 +8,12 @@ version = 1
 # 宿主机上的 Linux bridge。容器通过 veth 接入，内网网卡作为路由出口。
 bridge = "br-app"
 
+# 宿主机 bridge 和 veth 的接口组。与其他应用的组管理冲突时可调整。
+bridge_group = 1095782478
+veth_group = 1095782486
+# 宿主机端 veth 使用此前缀加随机后缀。前缀为 1 到 3 个 ASCII 字母或数字，以字母开头。
+veth_prefix = "ap"
+
 # 每台主机分配独立的 IPv4 容器子网，网关为 bridge 在子网内的地址。
 # appnet config 会复用可确认的 br-app 地址，或从 10.201.0.0/16 中建议一个不与本机网段重叠的 /24。
 # caitun001 示例：subnet 为 10.201.1.0/24，gateway 为 10.201.1.1。

@@ -1,0 +1,75 @@
+package cmd
+
+import (
+	"encoding/json/v2"
+	"fmt"
+	"io"
+	"net/netip"
+
+	"github.com/spf13/cobra"
+
+	"github.com/caitunai/appnet/internal/network"
+)
+
+func newAttachCommand() *cobra.Command {
+	var entry network.Registration
+	var address string
+	command := &cobra.Command{
+		Use:          "attach <service>",
+		Short:        "Connect an initialized rootless Podman container to the Appnet bridge",
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
+		RunE: func(command *cobra.Command, args []string) error {
+			var requested *network.Registration
+			if command.Flags().Changed("ipv4") {
+				ipv4, err := netip.ParseAddr(address)
+				if err != nil {
+					return fmt.Errorf("parse --ipv4: %w", err)
+				}
+				entry.IPv4 = ipv4
+				requested = &entry
+			}
+			result, err := network.Attach(command.Context(), command.ErrOrStderr(), args[0], requested)
+			if err != nil {
+				return err
+			}
+			return writeServiceNetwork(command.OutOrStdout(), result)
+		},
+	}
+	command.Flags().StringVar(&entry.Project, "project", "", "Project name for first registration")
+	command.Flags().Uint32Var(&entry.OwnerUID, "owner-uid", 0, "Rootless Podman owner UID for first registration")
+	command.Flags().StringVar(&entry.ContainerName, "container-name", "", "Podman container name for first registration")
+	command.Flags().StringVar(&address, "ipv4", "", "Fixed container IPv4 address for first registration")
+	command.MarkFlagsRequiredTogether("project", "owner-uid", "container-name", "ipv4")
+	return command
+}
+
+func newDetachCommand() *cobra.Command {
+	var remove bool
+	command := &cobra.Command{
+		Use:          "detach <service>",
+		Short:        "Disconnect a stopped container from the Appnet bridge",
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
+		RunE: func(command *cobra.Command, args []string) error {
+			result, err := network.Detach(command.Context(), command.ErrOrStderr(), args[0], remove)
+			if err != nil {
+				return err
+			}
+			return writeServiceNetwork(command.OutOrStdout(), result)
+		},
+	}
+	command.Flags().BoolVar(&remove, "remove", false, "Remove the service registration and release its IPv4 address")
+	return command
+}
+
+func writeServiceNetwork(output io.Writer, result network.ServiceNetwork) error {
+	data, err := json.Marshal(result)
+	if err != nil {
+		return fmt.Errorf("encode service network: %w", err)
+	}
+	if _, err := output.Write(append(data, '\n')); err != nil {
+		return fmt.Errorf("write service network: %w", err)
+	}
+	return nil
+}

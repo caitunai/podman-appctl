@@ -27,18 +27,31 @@ func newConfigCommand() *cobra.Command {
 			if result.BackupPath != "" {
 				command.Println("Backup saved at", result.BackupPath)
 			}
+			if result.ResolverBackupPath != "" {
+				command.Println("Container resolver backup saved at", result.ResolverBackupPath)
+			}
 			if err != nil {
 				return err
 			}
-			command.Println("Configuration template written to", result.Path)
+			if result.Path != "" {
+				command.Println("Configuration template written to", result.Path)
+			}
+			if result.ResolverWritten {
+				command.Println("Container resolver configuration written to", result.ResolverPath)
+			} else {
+				command.Println("Existing container resolver configuration kept at", result.ResolverPath)
+			}
+			if result.ResolverNeedsNameserver {
+				command.PrintErrln("Before using the resolver configuration, set a reachable nameserver in", result.ResolverPath)
+			}
 			if len(result.MissingFields) != 0 {
 				command.PrintErrln("Before initialization, fill in", strings.Join(result.MissingFields, ", "))
 			}
 			return nil
 		},
 	}
-	command.Flags().BoolVar(&preview, "new", false, "Generate a separate template, backing up the active configuration if it exists")
-	command.Flags().BoolVar(&overwrite, "overwrite", false, "Back up and replace the active configuration with the default template")
+	command.Flags().BoolVar(&preview, "new", false, "Back up existing files and generate separate host and resolver templates")
+	command.Flags().BoolVar(&overwrite, "overwrite", false, "Back up existing files and replace the active host and resolver configuration")
 	command.MarkFlagsMutuallyExclusive("new", "overwrite")
 	command.AddCommand(newConfigValidateCommand())
 	return command

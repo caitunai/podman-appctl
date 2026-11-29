@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,6 +22,8 @@ import (
 // DefaultPath is the active host configuration path.
 const DefaultPath = "/etc/appnet/config.toml"
 
+const resolverName = "resolv.conf"
+
 //go:embed config.default.toml
 var defaultTemplate []byte
 
@@ -33,11 +36,15 @@ const (
 	Overwrite
 )
 
-// Result records the template and backup paths. A backup can exist even when publication fails.
+// Result records the template, backup and resolver paths. A backup can exist even when publication fails.
 type Result struct {
-	Path          string
-	BackupPath    string
-	MissingFields []string
+	Path                    string
+	BackupPath              string
+	MissingFields           []string
+	ResolverPath            string
+	ResolverBackupPath      string
+	ResolverWritten         bool
+	ResolverNeedsNameserver bool
 }
 
 // Generate writes the default template to the host configuration directory as root.
@@ -49,8 +56,7 @@ func Generate(mode Mode) (Result, error) {
 	return generate(DefaultPath, mode, discoverHostDefaults())
 }
 
-func generate(path string, mode Mode, defaults hostSettings) (Result, error) {
-	var result Result
+func generate(path string, mode Mode, defaults hostSettings) (result Result, resultErr error) {
 	if mode != Create && mode != Preview && mode != Overwrite {
 		return result, fmt.Errorf("unknown config generation mode %d", mode)
 	}
@@ -90,48 +96,195 @@ func generate(path string, mode Mode, defaults hostSettings) (Result, error) {
 	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX); err != nil {
 		return result, fmt.Errorf("lock configuration directory: %w", err)
 	}
+	openedInfo, err = dir.Stat()
+	if err != nil {
+		return result, fmt.Errorf("inspect locked configuration directory: %w", err)
+	}
 
 	active, err := root.Lstat(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return result, fmt.Errorf("inspect active configuration %q: %w", path, err)
 	}
+	resolverPath := filepath.Join(directory, resolverName)
+	resolver, err := root.Lstat(resolverName)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return result, fmt.Errorf("inspect resolver configuration %q: %w", resolverPath, err)
+	}
 	switch {
-	case active != nil && mode == Create:
+	case active != nil && mode == Create && resolver != nil:
 		return result, fmt.Errorf("configuration %q already exists (use --new or --overwrite)", path)
 	case active == nil && mode == Overwrite:
 		return result, fmt.Errorf("configuration %q does not exist (use appnet config to create it)", path)
 	case active != nil && (!active.Mode().IsRegular() || !protected(active, uid)):
 		return result, fmt.Errorf("configuration %q must be a regular file owned by the invoking user and writable only by its owner", path)
+	case mode != Create && resolver != nil && (!resolver.Mode().IsRegular() || !protected(resolver, uid)):
+		return result, fmt.Errorf("resolver configuration %q must be a regular file owned by the invoking user and writable only by its owner", resolverPath)
 	}
 
 	stamp := time.Now().UTC().Format(time.RFC3339)
-	if active != nil {
+	gateway := defaults.Gateway
+	var originalResolver []byte
+	if mode == Create && active != nil {
 		original, err := root.ReadFile(name)
 		if err != nil {
-			return result, fmt.Errorf("read active configuration for backup: %w", err)
+			return result, fmt.Errorf("read active configuration %q: %w", path, err)
 		}
-		backupName, err := publishTimestamped(root, name+".bak."+stamp, "", original)
-		if err != nil {
-			return result, fmt.Errorf("write backup %q: %w", filepath.Join(directory, backupName), err)
+		// A resolver-only upgrade uses the active gateway, even if autodetection suggests another one.
+		settings, err := decodeHostConfig(bytes.NewReader(original), path)
+		gateway = ""
+		if err == nil {
+			gateway = settings.Host.Gateway
 		}
-		result.BackupPath = filepath.Join(directory, backupName)
-		if err := dir.Sync(); err != nil {
-			return result, fmt.Errorf("sync configuration backup: %w", err)
+	}
+	if mode != Create {
+		if active != nil {
+			_, result.BackupPath, err = backupConfigFile(root, name, stamp)
+			if err != nil {
+				return result, err
+			}
 		}
+		if resolver != nil {
+			originalResolver, result.ResolverBackupPath, err = backupConfigFile(root, resolverName, stamp)
+			if err != nil {
+				return result, err
+			}
+		}
+		if result.BackupPath != "" || result.ResolverBackupPath != "" {
+			if err := dir.Sync(); err != nil {
+				return result, fmt.Errorf("sync configuration backups: %w", err)
+			}
+		}
+	}
+	contents, missing := renderTemplate(defaults)
+	resolverContents, needsNameserver := renderResolver(gateway)
+	if mode == Preview {
+		result.Path, result.ResolverPath, err = publishPreviews(root, stamp, contents, resolverContents)
+		if err == nil {
+			result.MissingFields = missing
+			result.ResolverWritten = true
+			result.ResolverNeedsNameserver = needsNameserver
+		}
+		return result, err
 	}
 
-	contents, missing := renderTemplate(defaults)
-	if mode == Preview {
-		name, err = publishTimestamped(root, "config.new."+stamp, ".toml", contents)
-	} else {
-		err = atomicfile.Write(root, name, contents, 0o600, mode == Overwrite)
+	// Rootless Podman must be able to traverse the directory to open resolv.conf.
+	oldMode := openedInfo.Mode()
+	if oldMode.Perm()&0o111 != 0o111 {
+		if err := allowResolverAccess(dir, oldMode); err != nil {
+			return result, fmt.Errorf("allow traversal of configuration directory %q: %w", directory, err)
+		}
+		defer func() {
+			if resultErr != nil {
+				if err := dir.Chmod(oldMode); err != nil {
+					resultErr = errors.Join(resultErr, fmt.Errorf("restore configuration directory permissions %q: %w", directory, err))
+				}
+			}
+		}()
 	}
-	if err != nil {
-		return result, fmt.Errorf("write template %q: %w", filepath.Join(directory, name), err)
+	result.ResolverPath = resolverPath
+	if resolver == nil || mode == Overwrite {
+		if err := atomicfile.Write(root, resolverName, resolverContents, 0o644, resolver != nil); err != nil {
+			return result, fmt.Errorf("write resolver configuration %q: %w", resolverPath, err)
+		}
+		result.ResolverWritten = true
+		result.ResolverNeedsNameserver = needsNameserver
+		defer func() {
+			if resultErr == nil {
+				return
+			}
+			var err error
+			if resolver != nil {
+				err = atomicfile.Write(root, resolverName, originalResolver, resolver.Mode().Perm(), true)
+			} else {
+				err = root.Remove(resolverName)
+			}
+			if err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("roll back resolver configuration %q: %w", resolverPath, err))
+			} else {
+				result.ResolverWritten = false
+				result.ResolverNeedsNameserver = false
+				if resolver == nil {
+					result.ResolverPath = ""
+				}
+			}
+		}()
+	}
+	if active != nil && mode == Create {
+		return result, nil
+	}
+
+	if err := atomicfile.Write(root, name, contents, 0o600, mode == Overwrite); err != nil {
+		return result, fmt.Errorf("write template %q: %w", path, err)
 	}
 	result.Path = filepath.Join(directory, name)
 	result.MissingFields = missing
 	return result, nil
+}
+
+func backupConfigFile(root *os.Root, name, stamp string) ([]byte, string, error) {
+	original, err := root.ReadFile(name)
+	if err != nil {
+		return nil, "", fmt.Errorf("read %q for backup: %w", filepath.Join(root.Name(), name), err)
+	}
+	backup, err := publishTimestamped(root, name+".bak."+stamp, "", original)
+	path := filepath.Join(root.Name(), backup)
+	if err != nil {
+		return nil, "", fmt.Errorf("write backup %q: %w", path, err)
+	}
+	return original, path, nil
+}
+
+func publishPreviews(root *os.Root, stamp string, configContents, resolverContents []byte) (string, string, error) {
+	configName, err := publishTimestamped(root, "config.new."+stamp, ".toml", configContents)
+	configPath := filepath.Join(root.Name(), configName)
+	if err != nil {
+		return "", "", fmt.Errorf("write template %q: %w", configPath, err)
+	}
+	resolver, err := publishTimestamped(root, "resolv.new."+stamp, ".conf", resolverContents)
+	resolverPath := filepath.Join(root.Name(), resolver)
+	if err != nil {
+		writeErr := fmt.Errorf("write resolver template %q: %w", resolverPath, err)
+		if cleanupErr := root.Remove(configName); cleanupErr != nil {
+			return "", "", errors.Join(writeErr, fmt.Errorf("roll back template %q: %w", configPath, cleanupErr))
+		}
+		return "", "", writeErr
+	}
+	return configPath, resolverPath, nil
+}
+
+func allowResolverAccess(dir *os.File, mode os.FileMode) error {
+	// Adding search permission must not expose other files in a formerly private directory.
+	newSearch := 0o011 &^ mode.Perm()
+	if newSearch != 0 {
+		entries, err := dir.ReadDir(-1)
+		if err != nil {
+			return err
+		}
+		exposed := newSearch | newSearch<<1 | newSearch<<2
+		for _, entry := range entries {
+			if entry.Name() == resolverName {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode().Perm()&exposed != 0 {
+				return fmt.Errorf("restrict permissions on %q before enabling directory traversal", entry.Name())
+			}
+		}
+	}
+	return dir.Chmod(mode | 0o111)
+}
+
+func renderResolver(gateway string) ([]byte, bool) {
+	const header = "# Appnet container DNS. Bind-mount this file as /etc/resolv.conf.\n" +
+		"# Use the Appnet bridge address when a DNS server listens there.\n"
+	address, err := netip.ParseAddr(gateway)
+	if err != nil || !address.Is4() || !address.IsGlobalUnicast() {
+		return []byte(header + "# nameserver <reachable DNS IPv4 address>\n"), true
+	}
+	return []byte(header + "nameserver " + address.String() + "\n"), false
 }
 
 func renderTemplate(defaults hostSettings) ([]byte, []string) {

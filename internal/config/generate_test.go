@@ -23,6 +23,10 @@ func TestGeneratePreservesAndBacksUpActiveConfiguration(t *testing.T) {
 	if len(created.MissingFields) != 4 {
 		t.Fatalf("missing fields = %v, want four host fields", created.MissingFields)
 	}
+	if !created.ResolverWritten || !created.ResolverNeedsNameserver {
+		t.Fatalf("expected a resolver template requiring a nameserver: %+v", created)
+	}
+	assertResolverFile(t, created.ResolverPath, "\n# nameserver <reachable DNS IPv4 address>\n", 0o644)
 	assertConfigFile(t, path, string(defaultTemplate))
 
 	// An invalid file must still be backed up verbatim before a reset.
@@ -74,6 +78,130 @@ func TestGenerateFillsDetectedHostFields(t *testing.T) {
 	}
 	if err := Validate(path); err != nil {
 		t.Fatalf("generated configuration is invalid: %v", err)
+	}
+	if !result.ResolverWritten || result.ResolverNeedsNameserver {
+		t.Fatalf("unexpected resolver result: %+v", result)
+	}
+	assertResolverFile(t, result.ResolverPath, "\nnameserver 10.201.116.1\n", 0o644)
+}
+
+func TestGenerateAddsResolverToExistingConfiguration(t *testing.T) {
+	for _, mode := range []Mode{Create, Preview, Overwrite} {
+		directory := filepath.Join(t.TempDir(), "appnet")
+		if err := os.Mkdir(directory, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(directory, "config.toml")
+		if err := os.WriteFile(path, []byte(validHostTOML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result, err := generate(path, mode, hostSettings{Gateway: "10.201.116.1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.ResolverWritten || result.ResolverNeedsNameserver || result.ResolverBackupPath != "" {
+			t.Fatalf("mode %d returned unexpected resolver result: %+v", mode, result)
+		}
+		resolver := filepath.Join(directory, resolverName)
+		var wantDirectoryMode os.FileMode = 0o711
+		switch mode {
+		case Create:
+			if result.Path != "" || result.BackupPath != "" || result.ResolverPath != resolver {
+				t.Fatalf("resolver-only upgrade unexpectedly generated a TOML file: %+v", result)
+			}
+			assertResolverFile(t, resolver, "\nnameserver 10.201.1.1\n", 0o644)
+			assertConfigFile(t, path, validHostTOML)
+		case Preview:
+			if !strings.HasPrefix(filepath.Base(result.ResolverPath), "resolv.new.") {
+				t.Fatalf("unexpected resolver preview path: %q", result.ResolverPath)
+			}
+			assertResolverFile(t, result.ResolverPath, "\nnameserver 10.201.116.1\n", 0o600)
+			if _, err := os.Lstat(resolver); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("preview created the active resolver, stat returned %v", err)
+			}
+			assertConfigFile(t, path, validHostTOML)
+			wantDirectoryMode = 0o700
+		case Overwrite:
+			if result.ResolverPath != resolver {
+				t.Fatalf("unexpected active resolver path: %q", result.ResolverPath)
+			}
+			assertResolverFile(t, resolver, "\nnameserver 10.201.116.1\n", 0o644)
+		}
+		info, err := os.Stat(directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode().Perm(); mode != wantDirectoryMode {
+			t.Errorf("configuration directory mode = %o, want %o", mode, wantDirectoryMode)
+		}
+	}
+}
+
+func TestGenerateBacksUpCustomizedResolver(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if _, err := generate(path, Create, hostSettings{}); err != nil {
+		t.Fatal(err)
+	}
+	resolver := filepath.Join(filepath.Dir(path), resolverName)
+	const custom = "nameserver 10.10.10.53\nsearch example.net\n"
+	if err := os.WriteFile(resolver, []byte(custom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []Mode{Preview, Overwrite} {
+		result, err := generate(path, mode, hostSettings{Gateway: "10.201.116.1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.ResolverWritten || !strings.HasPrefix(filepath.Base(result.ResolverBackupPath), "resolv.conf.bak.") {
+			t.Fatalf("mode %d returned unexpected resolver result: %+v", mode, result)
+		}
+		assertConfigFile(t, result.ResolverBackupPath, custom)
+		if mode == Preview {
+			if result.ResolverPath == resolver {
+				t.Fatalf("preview wrote to the active resolver: %+v", result)
+			}
+			assertResolverFile(t, result.ResolverPath, "\nnameserver 10.201.116.1\n", 0o600)
+			contents, err := os.ReadFile(resolver)
+			if err != nil || string(contents) != custom {
+				t.Fatalf("preview changed active resolver, contents %q, error %v", contents, err)
+			}
+		} else {
+			if result.ResolverPath != resolver {
+				t.Fatalf("overwrite did not target the active resolver: %+v", result)
+			}
+			want, _ := renderResolver("10.201.116.1")
+			assertResolverFile(t, resolver, string(want), 0o644)
+		}
+	}
+}
+
+func TestGenerateKeepsDirectoryPrivateWhenOtherFilesWouldBeExposed(t *testing.T) {
+	directory := filepath.Join(t.TempDir(), "appnet")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(directory, "config.toml")
+	other := filepath.Join(directory, "private.txt")
+	if err := os.WriteFile(other, []byte("private data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(other, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := generate(path, Create, hostSettings{}); err == nil || !strings.Contains(err.Error(), "private.txt") {
+		t.Fatalf("generate returned %v, want inaccessible private file error", err)
+	}
+	for _, filename := range []string{path, filepath.Join(directory, resolverName)} {
+		if _, err := os.Lstat(filename); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%q should not have been created, got %v", filename, err)
+		}
+	}
+	info, err := os.Stat(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o700 {
+		t.Errorf("configuration directory mode = %o, want 0700", mode)
 	}
 }
 
@@ -168,5 +296,23 @@ func assertConfigFile(t *testing.T, path, want string) {
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("%q has permissions %o, want 0600", path, info.Mode().Perm())
+	}
+}
+
+func assertResolverFile(t *testing.T, path, want string, wantMode os.FileMode) {
+	t.Helper()
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(contents), want) {
+		t.Fatalf("resolver contents = %q, want %q", contents, want)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != wantMode {
+		t.Errorf("resolver file mode = %o, want %o", mode, wantMode)
 	}
 }
