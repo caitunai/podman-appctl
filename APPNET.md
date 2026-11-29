@@ -15,7 +15,7 @@ Appnet 面向现有两台 Linux 服务器，网络规划预留第三台。应用
 | --- | --- | --- |
 | 配置生成、校验与升级 | 首次安装生成标准 TOML。安装新版后可生成供比对的配置，校验候选配置，或备份后显式覆盖。 | `appnet config` 和 `appnet config validate` |
 | 宿主机网络 | 每台主机一座 bridge、一个 IPv4 子网和一个内网出口。首次部署和系统启动时恢复 bridge、网关、转发及 NAT。 | `appnet init`，宿主机防火墙负责转发放行。 |
-| 服务登记与接网 | 首次部署时登记服务并接网。以后按登记的 UID、容器名和固定 IP 接入 veth，配置 `lo` 和默认路由。 | `appnet attach` |
+| 服务登记与接网 | 首次部署时登记服务并接网。以后按登记的 UID、容器名或 Pod 名及固定 IP 接入 veth，配置 `lo` 和默认路由。 | `appnet attach` |
 | 容器清理 | 普通停止时清理运行时网络，保留服务登记供重启使用。永久下线时清理对应登记。 | `appnet detach` |
 | 服务状态 | 汇总本机已登记服务的容器和接网状态，支持按部署项目或服务筛选。 | `appnet status` |
 | 跨主机与局域网访问 | 由两端宿主机发布固定内网端口，出站使用各自的宿主机 IPv4 作为 SNAT 地址。地址和域名通过现有配置维护。 | `appnet dnat`、`appnet init`、宿主机防火墙和现有内网 DNS |
@@ -49,7 +49,7 @@ go build -o appnet .
 | `appnet init` | 管理员以 root 身份首次执行，开机时由 systemd 系统服务再次调用。创建并启用 bridge、配置网关和 IPv4 转发，通过 `nft` 配置出站 SNAT。宿主机使用 systemd-resolved 的 stub 时，配置网关 DNS 监听。 | 本机网络具备容器接网条件，SNAT 规则就绪。重复执行沿用已就绪的资源，遇到网段、接口、NAT 表或监听冲突时报告错误。 |
 | `appnet install service` | 管理员以 root 身份安装宿主机初始化服务时调用。 | 创建 `/etc/systemd/system/appnet.service` 并打印手动操作步骤。已有 unit 时停止并保留原文件。 |
 | `appnet check` | 系统服务或管理员调用。只读检查宿主机配置、内网网卡、bridge、网关和 IPv4 转发。 | 宿主机网络条件已具备。防火墙和真实业务连通性由验收测试确认。 |
-| `appnet attach <service>` | 在 `podman init` 成功后、应用启动前调用。首次部署由管理员提供登记参数，日常启动由 `www` 通过受限入口按服务标识接网。 | 当前容器的 veth、固定 IP 和默认路由已就绪，`<service>.internal` 已写入宿主机 hosts。首次调用同时保存服务登记。 |
+| `appnet attach <service>` | 在单容器或 Pod infra 的 `podman init` 成功后、应用启动前调用。首次部署由管理员提供登记参数，日常启动由 `www` 通过受限入口按服务标识接网。 | 服务的 veth、固定 IP 和默认路由已就绪，`<service>.internal` 已写入宿主机 hosts。首次调用同时保存服务登记。 |
 | `appnet detach <service>` | `www` 通过受限入口，在应用停止或启动中断后调用。管理员永久下线服务时使用 `--remove`。 | 已停用且归属明确的网络资源及服务域名已清理。`--remove` 在清理成功后删除服务登记。 |
 | `appnet dnat add <service>` | 管理员以 root 权限发布本机已登记服务的 IPv4 端口。 | 持久记录映射，并使用 nftables 支持未排除的物理网卡入站流量及宿主机本地访问。 |
 | `appnet dnat remove` | 管理员按协议和宿主机端口撤回 Appnet 映射。 | 已撤回映射，后续启动时不会恢复该映射。 |
@@ -90,22 +90,23 @@ go build -o appnet .
 
 ### 服务登记和清理
 
-服务在项目首次部署时登记。`appnet attach` 在首次接网成功时建立 root 管理的 `/var/lib/appnet/services.toml`，并在文件的 `[services.<service>]` 段保存 `project`、`owner_uid`、`container_name` 和 `ipv4`。整个文件在本机共享，服务标识和固定 IP 各自在本机唯一。容器 ID、netns 和 veth 归属按需记录在 `/run/appnet/`，由容器启动流程重建。
+服务在项目首次部署时登记。`appnet attach` 在首次接网成功时建立 root 管理的 `/var/lib/appnet/services.toml`。`[services.<service>]` 段保存 `project`、`owner_uid`、`ipv4` 以及一个目标字段 `container_name` 或 `pod_name`。服务标识和固定 IP 各自在本机唯一。目标 ID、netns 和 veth 归属按需记录在 `/run/appnet/`，由启动流程重建。
 
 | 操作 | 行为 |
 | --- | --- |
 | `appnet attach <service> --project <project> --owner-uid <uid> --container-name <name> --ipv4 <ip>` | 管理员在 rootless 容器初始化后调用。四个登记参数一起提供，校验地址和容器身份，成功接网后写入登记。重复提交相同登记可安全重试。同一服务标识已有不同参数时返回冲突错误。 |
+| `appnet attach <service> --project <project> --owner-uid <uid> --pod-name <name> --ipv4 <ip>` | 管理员在 Pod 的 infra 容器初始化后、应用成员启动前调用。在 `--container-name` 和 `--pod-name` 中选择一项。Appnet 给整个 Pod 分配一个固定 IP 和一对 veth。 |
 | `appnet attach <service>` | 日常重启或重建时由服务启动流程调用，使用登记中的固定 IP 和容器身份，接网后将 `<service>.internal` 写入宿主机 `/etc/hosts`。 |
 | `appnet detach <service>` | 容器停止或启动失败后清理已停用的 veth 等运行时资源和该服务的 Appnet 域名记录，保留登记和 IP 分配。 |
 | `appnet detach <service> --remove` | 管理员永久下线服务时调用。先撤销该服务相关的宿主机端口映射并停止容器。清理网络成功后删除登记并释放 IP。 |
 
 Appnet 串行校验和更新登记文件，并使用原子替换写入。首次接网或写入失败时回滚本次新增的网络资源，保留已有登记。普通启停入口只接受已授权的服务标识，登记新服务或永久删除登记使用管理员入口。需要更换固定 IP 或容器名时，管理员先按下线流程清理旧登记，再登记新参数。
 
-`attach` 使用以 `--network=none` 创建、已执行 `podman init` 且尚未启动的容器。此时 `podman inspect` 报告 `initialized`、网络模式 `none` 以及大于 `0` 的 PID。Appnet 以登记的部署 UID 查询本机 Podman，校验容器网络命名空间的归属，再通过已打开的描述符配置容器的 `eth0`。`detach` 清理前要求容器已停止且 Podman 报告 PID 为 `0`，或容器已移除。启动中断时先完成 Podman 清理，再清理 Appnet 网络。运行时归属记录存放在 `/run/appnet/attachments.json`，用于中断重试和识别旧 veth。持久登记仍使用 TOML。
+`attach` 使用以 `--network=none` 创建、已执行 `podman init` 且尚未启动的容器或 Pod infra。此时 `podman inspect` 报告 `initialized`、网络模式 `none` 以及大于 `0` 的 PID。Appnet 以登记的部署 UID 查询本机 Podman，校验目标和网络命名空间的归属，再通过已打开的描述符配置 `eth0`。`detach` 清理前要求目标已停止且 Podman 报告相关 PID 为 `0`，或目标已移除。Pod 接网时核对 Pod ID 和 infra 容器归属，清理时核对整组成员的状态。启动中断时先完成 Podman 清理，再清理 Appnet 网络。运行时归属记录存放在 `/run/appnet/attachments.json`，用于中断重试和识别旧 veth。
 
 登记和永久移除从管理员 root 入口执行。拥有完整 sudo 权限的管理员可用 `sudo env -u SUDO_UID /usr/local/bin/appnet attach demo --project example --owner-uid "$(id -u www)" --container-name demo --ipv4 10.201.55.20` 首次登记试点服务。请按服务器配置选择实际可用的固定 IP 和二进制路径。日常启停可在 sudoers 中按完整绝对路径和单个服务名分别授权 `attach demo` 与 `detach demo`，由 Appnet 核对调用者 UID；管理员入口和环境覆盖权限只给管理员。永久下线从同一管理员入口运行 `detach demo --remove`。
 
-成功时 stdout 只输出一行 `version: 1` 的 JSON 对象。固定字段为 `version`、`service`、`project`、`owner_uid`、`container_name`、`ipv4`、`attached` 和 `registration_removed`。可确认的接网信息另含 `container_id`、`bridge`、`cidr`、`gateway`、`host_interface` 和 `container_interface`。`detach` 中的这些可选字段指刚清理的接网，`ipv4` 仍表示登记中的固定地址。失败时返回非零退出码。`podman`、`ip` 和 `nsenter` 的执行命令、输出和退出状态以及 Appnet 诊断都写入 stderr。
+成功时 stdout 只输出一行 `version: 1` 的 JSON 对象。公共字段为 `version`、`service`、`project`、`owner_uid`、`ipv4`、`attached` 和 `registration_removed`。单容器目标有 `container_name` 和可确认的 `container_id`。Pod 目标有 `pod_name`，已接网时还报告 `pod_id` 和 `infra_container_id`。可确认的接网信息另含 `bridge`、`cidr`、`gateway`、`host_interface` 和 `container_interface`。`detach` 中的这些可选字段指刚清理的接网，`ipv4` 仍表示登记中的固定地址。失败时返回非零退出码。`podman`、`ip` 和 `nsenter` 的执行命令、输出和退出状态以及 Appnet 诊断都写入 stderr。
 
 验收时用一项试点服务检查首次接网、启动前重复接网、停止后的重复清理和保留固定 IP。把 stdout 重定向到文件时，预期只有一行 JSON，系统命令日志仍可从 stderr 查看。需要回滚时先停止试点容器，再用 `detach` 清理；确认永久下线后由管理员运行 `detach --remove`。参考 [Podman inspect](https://docs.podman.io/en/v5.4.2/markdown/podman-container-inspect.1.html)、[Linux 命名空间所有者](https://man7.org/linux/man-pages/man2/NS_GET_OWNER_UID.2const.html) 和 [nsenter](https://man7.org/linux/man-pages/man1/nsenter.1.html)。
 
@@ -233,6 +234,37 @@ MySQL、持久化 Redis 的地址固定到实际承载数据的实例。使用�
 使用 `--network=none` 创建容器时，加上 `-v /etc/appnet/resolv.conf:/etc/resolv.conf:ro`。以部署用户身份用 `test -r /etc/appnet/resolv.conf` 确认能读取文件，再按正常接网流程启动容器并测试实际业务域名。使用 bridge 网关作为 DNS 地址时，先确认网关上的 DNS 监听已就绪。若需撤回此配置，在重建容器时去掉该挂载。`--network=none` 与 Podman 的 `--dns` 参数互斥。
 
 参考 [systemd linger](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)、[Quadlet 的启动依赖](https://docs.podman.io/en/v5.4.2/markdown/podman-systemd.unit.5.html#implicit-network-dependencies)、[Podman 的手工接网示例](https://containers.github.io/podman.io_old/old/community/meeting/notes/2021-10-05/Podman-Rootless-Networking.pdf#page=7) 和 [Podman DNS 参数](https://docs.podman.io/en/v5.4.2/markdown/podman-run.1.html#dns-ipaddr)。
+
+### Rootless Pod 接网试点
+
+以部署用户创建 `--network=none` 的 Pod，保留默认的 infra 容器和网络命名空间共享。执行 `podman pod inspect --format '{{.InfraContainerID}}' <pod>` 找到 infra ID，再执行 `podman init <infra-id>`。`podman container inspect` 应报告 `initialized`、`none` 和大于 `0` 的 PID。参考 [Podman Pod 创建](https://docs.podman.io/en/v5.4.2/markdown/podman-pod-create.1.html) 和 [Podman Pod inspect](https://docs.podman.io/en/v5.4.2/markdown/podman-pod-inspect.1.html)。
+
+试点服务器上的 `appnet-pod-probe` 已完成 infra 初始化时，可以直接添加应用和探针两个成员。以下 `10.201.55.21` 和 TCP `18001` 是示例，登记前确认两者空闲。Pod 成员使用 `--pod` 加入共享网络，需要 Appnet DNS 的成员按常规挂载 `/etc/appnet/resolv.conf`。
+
+```sh
+pod=appnet-pod-probe
+podman create --pod "$pod" --name "${pod}-web" --pull=never \
+  --stop-signal SIGINT --tmpfs /srv/appnet-http \
+  --volume /etc/appnet/resolv.conf:/etc/resolv.conf:ro \
+  --entrypoint python3 localhost/local/python:1 \
+  -m http.server 8000 --bind 0.0.0.0 --directory /srv/appnet-http
+podman create --pod "$pod" --name "${pod}-client" --pull=never \
+  --stop-signal SIGINT --volume /etc/appnet/resolv.conf:/etc/resolv.conf:ro \
+  --entrypoint python3 localhost/local/python:1 -c 'import time; time.sleep(86400)'
+
+sudo env -u SUDO_UID /usr/local/bin/appnet attach "$pod" \
+  --project appnet-test --owner-uid "$(id -u)" --pod-name "$pod" --ipv4 10.201.55.21
+podman pod start "$pod"
+podman exec "${pod}-client" python3 -c \
+  'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8000/", timeout=5).status)'
+curl --connect-timeout 5 http://10.201.55.21:8000/
+sudo appnet dnat add "$pod" --host-port 18001 --container-port 8000
+curl --connect-timeout 5 http://127.0.0.1:18001/
+```
+
+接网结果应含一个 `host_interface`、已登记的 `pod_name`、当前 `pod_id` 和 `infra_container_id`。Pod 内探针应通过 `localhost` 得到 HTTP `200`，宿主机可通过固定 IP 和发布端口访问，`<service>.internal` 解析为该 Pod 的固定 IPv4。重启单个成员后重复上述访问检查，Pod 的 veth 应继续可见。两个成员需要各自监听不同端口时，可用多个 `appnet dnat add` 命令将宿主机端口发布到同一个 Pod 的各个目标端口。
+
+测试整组重启时，执行 `podman pod stop "$pod"`，再执行普通 `sudo appnet detach "$pod"`。确认 infra 已停止后重新执行 `podman init <infra-id>`、`sudo appnet attach "$pod"` 和 `podman pod start "$pod"`，原 IP、域名和端口映射应恢复。卸载试点时先用 `sudo appnet dnat remove --host-port 18001` 撤回端口，停止 Pod，再由管理员用 `sudo env -u SUDO_UID /usr/local/bin/appnet detach "$pod" --remove` 删除登记，最后以部署用户执行 `podman pod rm "$pod"`。回滚到早于 Pod 支持的 Appnet 前，先按这一路径清理 Pod 登记。
 
 ### 配置与权限
 

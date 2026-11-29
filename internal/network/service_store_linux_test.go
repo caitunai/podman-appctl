@@ -35,6 +35,37 @@ func TestServiceRegistryRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPodAndContainerRegistrationsRoundTrip(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	legacy := Registration{Project: "web", OwnerUID: 1000, ContainerName: "web", IPv4: netip.MustParseAddr("10.201.55.20")}
+	pod := Registration{Project: "web", OwnerUID: 1000, PodName: "web", IPv4: netip.MustParseAddr("10.201.55.21")}
+	store := serviceStore{registryRoot: root, entries: map[string]Registration{"legacy": legacy, "frontend": pod}}
+	if err := store.saveRegistry(); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := root.ReadFile(registryFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := decodeRegistry(contents)
+	if err != nil || !maps.Equal(loaded, store.entries) {
+		t.Fatalf("decodeRegistry returned %v, %v for %q", loaded, err, contents)
+	}
+	duplicate := pod
+	duplicate.IPv4 = netip.MustParseAddr("10.201.55.22")
+	if err := checkRegistrationConflict(loaded, "duplicate", duplicate); err == nil {
+		t.Fatal("accepted a duplicate pod registration")
+	}
+	duplicate.ContainerName = "web-container"
+	if err := duplicate.validate("duplicate"); err == nil {
+		t.Fatal("accepted both a pod and a container in one registration")
+	}
+}
+
 func TestAttachmentRecordsPreserveOriginalVethGroup(t *testing.T) {
 	const legacy = `{
 		"backend": {

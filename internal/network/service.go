@@ -6,7 +6,8 @@ import "net/netip"
 type Registration struct {
 	Project       string     `json:"project"`
 	OwnerUID      uint32     `json:"owner_uid"`
-	ContainerName string     `json:"container_name"`
+	ContainerName string     `json:"container_name,omitempty"`
+	PodName       string     `json:"pod_name,omitempty"`
 	IPv4          netip.Addr `json:"ipv4"`
 }
 
@@ -16,6 +17,8 @@ type ServiceNetwork struct {
 	Service string `json:"service"`
 	Registration
 	ContainerID         string `json:"container_id,omitempty"`
+	PodID               string `json:"pod_id,omitempty"`
+	InfraContainerID    string `json:"infra_container_id,omitempty"`
 	Bridge              string `json:"bridge,omitempty"`
 	CIDR                string `json:"cidr,omitempty"`
 	Gateway             string `json:"gateway,omitempty"`

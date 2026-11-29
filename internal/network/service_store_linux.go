@@ -96,7 +96,8 @@ func decodeAttachments(data []byte) (map[string]attachment, error) {
 		}
 		if !hostVethName.MatchString(current.HostInterface) || !containerID.MatchString(current.ContainerID) || current.NetNS.Inode == 0 ||
 			current.Bridge == "" || current.CIDR.Addr() != current.Registration.IPv4 || !current.Gateway.Is4() || !current.CIDR.Contains(current.Gateway) ||
-			current.VethGroup > math.MaxInt32 {
+			current.VethGroup > math.MaxInt32 || (current.PodID == "") != (current.Registration.PodName == "") ||
+			current.PodID != "" && (!containerID.MatchString(current.PodID) || current.PodID == current.ContainerID) {
 			return nil, fmt.Errorf("invalid attachment record for service %q", service)
 		}
 		if current.VethGroup == 0 {
@@ -190,16 +191,17 @@ func decodeRegistry(data []byte) (map[string]Registration, error) {
 		}
 		project, projectOK := fields["project"].(string)
 		container, containerOK := fields["container_name"].(string)
+		pod, podOK := fields["pod_name"].(string)
 		uid, uidOK := fields["owner_uid"].(int64)
 		ip, ipOK := fields["ipv4"].(string)
-		if !projectOK || !containerOK || !uidOK || uid <= 0 || uid >= int64(^uint32(0)) || !ipOK {
+		if !projectOK || containerOK == podOK || !uidOK || uid <= 0 || uid >= int64(^uint32(0)) || !ipOK {
 			return nil, fmt.Errorf("invalid fields for service %q", service)
 		}
 		addr, err := netip.ParseAddr(ip)
 		if err != nil {
 			return nil, fmt.Errorf("invalid IPv4 address for service %q: %w", service, err)
 		}
-		entry := Registration{Project: project, OwnerUID: uint32(uid), ContainerName: container, IPv4: addr}
+		entry := Registration{Project: project, OwnerUID: uint32(uid), ContainerName: container, PodName: pod, IPv4: addr}
 		if err := entry.validate(service); err != nil {
 			return nil, err
 		}
@@ -216,8 +218,8 @@ func checkRegistrationConflict(entries map[string]Registration, service string, 
 		if name == service {
 			continue
 		}
-		if other.IPv4 == entry.IPv4 || other.OwnerUID == entry.OwnerUID && other.ContainerName == entry.ContainerName {
-			return fmt.Errorf("service %q conflicts with the IPv4 address or container of service %q", service, name)
+		if other.IPv4 == entry.IPv4 || entry.sameTarget(other) {
+			return fmt.Errorf("service %q conflicts with the IPv4 address or Podman target of service %q", service, name)
 		}
 	}
 	return nil
@@ -226,9 +228,15 @@ func checkRegistrationConflict(entries map[string]Registration, service string, 
 func (store *serviceStore) saveRegistry() error {
 	services := make(map[string]map[string]any, len(store.entries))
 	for name, entry := range store.entries {
-		services[name] = map[string]any{
-			"project": entry.Project, "owner_uid": entry.OwnerUID, "container_name": entry.ContainerName, "ipv4": entry.IPv4.String(),
+		fields := map[string]any{
+			"project": entry.Project, "owner_uid": entry.OwnerUID, "ipv4": entry.IPv4.String(),
 		}
+		if entry.PodName != "" {
+			fields["pod_name"] = entry.PodName
+		} else {
+			fields["container_name"] = entry.ContainerName
+		}
+		services[name] = fields
 	}
 	encoder, err := viper.NewCodecRegistry().Encoder("toml")
 	if err != nil {

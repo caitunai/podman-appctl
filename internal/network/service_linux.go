@@ -37,6 +37,7 @@ type namespaceID struct {
 type attachment struct {
 	Registration  Registration `json:"registration"`
 	ContainerID   string       `json:"container_id"`
+	PodID         string       `json:"pod_id,omitempty"`
 	NetNS         namespaceID  `json:"netns"`
 	Bridge        string       `json:"bridge"`
 	CIDR          netip.Prefix `json:"cidr"`
@@ -46,8 +47,12 @@ type attachment struct {
 }
 
 func (entry Registration) validate(service string) error {
-	if !serviceName.MatchString(service) || !serviceName.MatchString(entry.Project) || !serviceName.MatchString(entry.ContainerName) {
-		return fmt.Errorf("invalid service, project or container name for %q", service)
+	if !serviceName.MatchString(service) || !serviceName.MatchString(entry.Project) {
+		return fmt.Errorf("invalid service or project name for %q", service)
+	}
+	if (entry.ContainerName == "") == (entry.PodName == "") ||
+		entry.ContainerName != "" && !serviceName.MatchString(entry.ContainerName) || entry.PodName != "" && !serviceName.MatchString(entry.PodName) {
+		return fmt.Errorf("service %q requires exactly one valid container or pod name", service)
 	}
 	if entry.OwnerUID == 0 || entry.OwnerUID == ^uint32(0) {
 		return fmt.Errorf("service %q requires a valid rootless owner UID", service)
@@ -58,10 +63,19 @@ func (entry Registration) validate(service string) error {
 	return nil
 }
 
+func (entry Registration) sameTarget(other Registration) bool {
+	return entry.OwnerUID == other.OwnerUID && entry.ContainerName == other.ContainerName && entry.PodName == other.PodName
+}
+
 func serviceNetwork(service string, entry Registration, current attachment) ServiceNetwork {
 	result := ServiceNetwork{Version: serviceVersion, Service: service, Registration: entry}
 	if current.HostInterface != "" {
-		result.ContainerID = current.ContainerID
+		if entry.PodName != "" {
+			result.PodID = current.PodID
+			result.InfraContainerID = current.ContainerID
+		} else {
+			result.ContainerID = current.ContainerID
+		}
 		result.Bridge = current.Bridge
 		result.CIDR = current.CIDR.String()
 		result.Gateway = current.Gateway.String()
@@ -151,7 +165,7 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 	}
 	for name, other := range store.attachments {
 		if name == service && other.Registration != entry || name != service &&
-			(other.Registration.IPv4 == entry.IPv4 || other.Registration.OwnerUID == entry.OwnerUID && other.Registration.ContainerName == entry.ContainerName) {
+			(other.Registration.IPv4 == entry.IPv4 || entry.sameTarget(other.Registration)) {
 			return ServiceNetwork{}, fmt.Errorf("registration conflicts with the runtime record for %q", name)
 		}
 	}
@@ -160,7 +174,7 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 		return ServiceNetwork{}, err
 	}
 	if !usableContainerIPv4(host, entry.IPv4) {
-		return ServiceNetwork{}, fmt.Errorf("IPv4 address %s is not available for a container in %s", entry.IPv4, host.Subnet)
+		return ServiceNetwork{}, fmt.Errorf("IPv4 address %s is not available for a service in %s", entry.IPv4, host.Subnet)
 	}
 	if err := check(ctx, host, commands.host); err != nil {
 		return ServiceNetwork{}, err
@@ -169,11 +183,16 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 	if err != nil {
 		return ServiceNetwork{}, err
 	}
-	container, err := client.inspect(ctx, entry.ContainerName)
+	endpoint, err := client.inspectEndpoint(ctx, entry)
 	if err != nil {
 		return ServiceNetwork{}, err
 	}
+	container := endpoint.Container
 	if !container.readyForAttach() {
+		if entry.PodName != "" {
+			return ServiceNetwork{}, fmt.Errorf("create pod %q with --network=none and initialize its infra container %s before attach (state %s, network %s, PID %d)",
+				entry.PodName, container.ID, container.State, container.Mode, container.PID)
+		}
 		return ServiceNetwork{}, fmt.Errorf("container %q must be created with --network=none and initialized before attach (state %s, network %s, PID %d)",
 			entry.ContainerName, container.State, container.Mode, container.PID)
 	}
@@ -182,25 +201,30 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 		return ServiceNetwork{}, err
 	}
 	defer ns.close()
-	confirmed, err := client.inspect(ctx, entry.ContainerName)
+	confirmed, err := client.inspectEndpoint(ctx, entry)
 	if err != nil {
 		return ServiceNetwork{}, err
 	}
-	if confirmed != container {
-		return ServiceNetwork{}, errors.New("container changed while opening the network namespace")
+	if confirmed != endpoint {
+		return ServiceNetwork{}, errors.New("Podman target changed while opening the network namespace")
 	}
 	if err := ns.confirm(container.PID); err != nil {
 		return ServiceNetwork{}, err
 	}
 	for name, other := range store.attachments {
-		if name != service && (other.NetNS == ns.id || other.ContainerID == container.ID) {
-			return ServiceNetwork{}, fmt.Errorf("container identity is already attached by service %q", name)
+		if name != service && (other.NetNS == ns.id || other.ContainerID == container.ID || endpoint.PodID != "" && other.PodID == endpoint.PodID) {
+			return ServiceNetwork{}, fmt.Errorf("Podman target or its network namespace is already attached by service %q", name)
 		}
 	}
 	current, exists := store.attachments[service]
 	cidr := netip.PrefixFrom(entry.IPv4, host.Subnet.Bits())
-	if exists && (current.ContainerID != container.ID || current.NetNS != ns.id) {
-		if current.ContainerID != container.ID {
+	if exists && (current.ContainerID != container.ID || current.PodID != endpoint.PodID || current.NetNS != ns.id) {
+		if current.ContainerID != container.ID || current.PodID != endpoint.PodID {
+			if current.PodID != "" {
+				if _, err := client.requirePodStopped(ctx, current.PodID); err != nil {
+					return ServiceNetwork{}, err
+				}
+			}
 			if err := client.requireStopped(ctx, current.ContainerID); err != nil {
 				return ServiceNetwork{}, err
 			}
@@ -212,7 +236,7 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 	}
 	if exists {
 		if current.Bridge != host.Bridge || current.CIDR != cidr || current.Gateway != host.Gateway.Addr() || current.VethGroup != host.VethGroup {
-			return ServiceNetwork{}, errors.New("host configuration changed since attachment, detach the stopped container first")
+			return ServiceNetwork{}, errors.New("host configuration changed since attachment, detach the stopped service first")
 		}
 	} else {
 		links, err := commands.links(ctx, nil)
@@ -226,6 +250,7 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 		current = attachment{
 			Registration:  entry,
 			ContainerID:   container.ID,
+			PodID:         endpoint.PodID,
 			NetNS:         ns.id,
 			Bridge:        host.Bridge,
 			CIDR:          cidr,
@@ -300,6 +325,17 @@ func (store *serviceStore) vethName(prefix string, links []link) (string, error)
 func (store *serviceStore) rollbackAttachment(ctx context.Context, commands serviceCommands, client podmanClient, service string, current attachment) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	if current.PodID != "" {
+		pod, found, err := client.lookupPod(cleanup, current.PodID)
+		if err != nil {
+			return fmt.Errorf("confirm pod state before cleanup: %w", err)
+		}
+		if found {
+			if err := pod.requireInactiveMembers(); err != nil {
+				return err
+			}
+		}
+	}
 	container, found, err := client.lookup(cleanup, current.ContainerID)
 	if err != nil {
 		return fmt.Errorf("confirm container state before cleanup: %w", err)
@@ -370,7 +406,17 @@ func (store *serviceStore) detach(ctx context.Context, commands serviceCommands,
 		if err != nil {
 			return ServiceNetwork{}, err
 		}
-		if err := client.requireStopped(ctx, entry.ContainerName); err != nil {
+		if entry.PodName != "" {
+			podID, err := client.requirePodStopped(ctx, entry.PodName)
+			if err != nil {
+				return ServiceNetwork{}, err
+			}
+			if recorded && current.PodID != podID {
+				if _, err := client.requirePodStopped(ctx, current.PodID); err != nil {
+					return ServiceNetwork{}, err
+				}
+			}
+		} else if err := client.requireStopped(ctx, entry.ContainerName); err != nil {
 			return ServiceNetwork{}, err
 		}
 		if recorded {

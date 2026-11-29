@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"io"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,6 +22,29 @@ func TestAttachRequiresAllRegistrationFlags(t *testing.T) {
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("unexpected stdout on error: %q", stdout.String())
+	}
+}
+
+func TestAttachRequiresExactlyOneRegistrationTarget(t *testing.T) {
+	common := []string{"demo", "--project", "example", "--owner-uid", "1000", "--ipv4", "10.201.55.20"}
+	for _, test := range []struct {
+		name string
+		args []string
+	}{
+		{name: "missing target", args: common},
+		{name: "both targets", args: append(slices.Clone(common), "--container-name", "demo", "--pod-name", "example")},
+		{name: "pod name without registration options", args: []string{"demo", "--pod-name", "example"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			command := newAttachCommand()
+			command.SetOut(io.Discard)
+			command.SetErr(io.Discard)
+			command.SetArgs(test.args)
+			err := command.Execute()
+			if err == nil || !strings.Contains(err.Error(), "pod-name") || !strings.Contains(err.Error(), "container-name") {
+				t.Fatalf("expected target validation error, got %v", err)
+			}
+		})
 	}
 }
 
@@ -49,7 +73,7 @@ func TestServiceNetworkWritesOneJSONRecord(t *testing.T) {
 	if err := json.Unmarshal([]byte(line), &fields); err != nil {
 		t.Fatal(err)
 	}
-	if fields["ipv4"] != "10.201.55.20" || fields["project"] != "example" || fields["attached"] != true || fields["registration_removed"] != false {
+	if fields["ipv4"] != "10.201.55.20" || fields["project"] != "example" || fields["container_name"] != "demo" || fields["attached"] != true || fields["registration_removed"] != false {
 		t.Fatalf("unexpected network result: %s", line)
 	}
 }

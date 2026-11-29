@@ -75,8 +75,8 @@ func newPodmanClient(uid uint32, log io.Writer) (podmanClient, error) {
 	}, nil
 }
 
-func (client podmanClient) run(ctx context.Context, args ...string) ([]byte, error) {
-	command := exec.CommandContext(ctx, client.path, append([]string{"--remote=false", "container"}, args...)...)
+func (client podmanClient) run(ctx context.Context, group string, args ...string) ([]byte, error) {
+	command := exec.CommandContext(ctx, client.path, append([]string{"--remote=false", group}, args...)...)
 	command.Env = client.env
 	command.Dir = "/"
 	command.SysProcAttr = &syscall.SysProcAttr{Credential: client.credential}
@@ -88,6 +88,8 @@ type inspectedContainer struct {
 	State string
 	Mode  string
 	PID   int
+	PodID string
+	Infra bool
 }
 
 func (container inspectedContainer) readyForAttach() bool {
@@ -96,24 +98,38 @@ func (container inspectedContainer) readyForAttach() bool {
 
 func (client podmanClient) inspect(ctx context.Context, name string) (inspectedContainer, error) {
 	// Limit logged inspect data to identity, lifecycle and namespace inputs.
-	const format = `{{.ID}} {{.Name}} {{.State.Status}} {{.HostConfig.NetworkMode}} {{.State.Pid}}`
-	data, err := client.run(ctx, "inspect", "--format", format, "--", name)
+	const format = `{{.ID}} {{.Name}} {{.State.Status}} {{.HostConfig.NetworkMode}} {{.State.Pid}} {{if .Pod}}{{.Pod}}{{else}}-{{end}} {{.IsInfra}}`
+	data, err := client.run(ctx, "container", "inspect", "--format", format, "--", name)
 	if err != nil {
 		return inspectedContainer{}, err
 	}
+	return parseInspectedContainer(data, name)
+}
+
+func parseInspectedContainer(data []byte, name string) (inspectedContainer, error) {
 	fields := strings.Fields(string(data))
-	if len(fields) != 5 || !containerID.MatchString(fields[0]) || (fields[1] != name && fields[0] != name) {
+	if len(fields) != 7 || !containerID.MatchString(fields[0]) || (fields[1] != name && fields[0] != name) {
 		return inspectedContainer{}, fmt.Errorf("invalid Podman inspection result for %q", name)
 	}
 	pid, err := strconv.Atoi(fields[4])
 	if err != nil || pid < 0 {
 		return inspectedContainer{}, fmt.Errorf("invalid Podman PID for %q", name)
 	}
-	return inspectedContainer{ID: fields[0], State: fields[2], Mode: fields[3], PID: pid}, nil
+	podID := fields[5]
+	if podID == "-" {
+		podID = ""
+	} else if !containerID.MatchString(podID) || podID == fields[0] {
+		return inspectedContainer{}, fmt.Errorf("invalid Podman pod ID for container %q", name)
+	}
+	infra, err := strconv.ParseBool(fields[6])
+	if err != nil || infra && podID == "" {
+		return inspectedContainer{}, fmt.Errorf("invalid Podman infra flag for container %q", name)
+	}
+	return inspectedContainer{ID: fields[0], State: fields[2], Mode: fields[3], PID: pid, PodID: podID, Infra: infra}, nil
 }
 
 func (client podmanClient) lookup(ctx context.Context, name string) (inspectedContainer, bool, error) {
-	if _, err := client.run(ctx, "exists", "--", name); err != nil {
+	if _, err := client.run(ctx, "container", "exists", "--", name); err != nil {
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 1 {
 			return inspectedContainer{}, false, nil
 		}

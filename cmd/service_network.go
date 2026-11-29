@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -16,12 +17,16 @@ func newAttachCommand() *cobra.Command {
 	var address string
 	command := &cobra.Command{
 		Use:          "attach <service>",
-		Short:        "Connect an initialized rootless Podman container to the Appnet bridge",
+		Short:        "Connect an initialized rootless Podman container or pod to the Appnet bridge",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(command *cobra.Command, args []string) error {
 			var requested *network.Registration
-			if command.Flags().Changed("ipv4") {
+			targetSpecified := command.Flags().Changed("container-name") || command.Flags().Changed("pod-name")
+			if targetSpecified || command.Flags().Changed("ipv4") {
+				if !targetSpecified || !command.Flags().Changed("ipv4") {
+					return errors.New("first registration requires --project, --owner-uid, --ipv4 and either --container-name or --pod-name")
+				}
 				ipv4, err := netip.ParseAddr(address)
 				if err != nil {
 					return fmt.Errorf("parse --ipv4: %w", err)
@@ -39,8 +44,10 @@ func newAttachCommand() *cobra.Command {
 	command.Flags().StringVar(&entry.Project, "project", "", "Project name for first registration")
 	command.Flags().Uint32Var(&entry.OwnerUID, "owner-uid", 0, "Rootless Podman owner UID for first registration")
 	command.Flags().StringVar(&entry.ContainerName, "container-name", "", "Podman container name for first registration")
-	command.Flags().StringVar(&address, "ipv4", "", "Fixed container IPv4 address for first registration")
-	command.MarkFlagsRequiredTogether("project", "owner-uid", "container-name", "ipv4")
+	command.Flags().StringVar(&entry.PodName, "pod-name", "", "Podman pod name for first registration")
+	command.Flags().StringVar(&address, "ipv4", "", "Fixed IPv4 address for first registration")
+	command.MarkFlagsRequiredTogether("project", "owner-uid", "ipv4")
+	command.MarkFlagsMutuallyExclusive("container-name", "pod-name")
 	return command
 }
 
@@ -48,7 +55,7 @@ func newDetachCommand() *cobra.Command {
 	var remove bool
 	command := &cobra.Command{
 		Use:          "detach <service>",
-		Short:        "Disconnect a stopped container from the Appnet bridge",
+		Short:        "Disconnect a stopped container or pod from the Appnet bridge",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(command *cobra.Command, args []string) error {
