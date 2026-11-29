@@ -14,7 +14,7 @@ import (
 
 func newAttachCommand() *cobra.Command {
 	var entry network.Registration
-	var address string
+	var address, bridge string
 	command := &cobra.Command{
 		Use:          "attach <service>",
 		Short:        "Connect an initialized rootless Podman container or pod to the Appnet bridge",
@@ -34,7 +34,7 @@ func newAttachCommand() *cobra.Command {
 				entry.IPv4 = ipv4
 				requested = &entry
 			}
-			result, err := network.Attach(command.Context(), command.ErrOrStderr(), args[0], requested)
+			result, err := network.Attach(command.Context(), command.ErrOrStderr(), args[0], bridge, requested)
 			if err != nil {
 				return err
 			}
@@ -46,6 +46,7 @@ func newAttachCommand() *cobra.Command {
 	command.Flags().StringVar(&entry.ContainerName, "container-name", "", "Podman container name for first registration")
 	command.Flags().StringVar(&entry.PodName, "pod-name", "", "Podman pod name for first registration")
 	command.Flags().StringVar(&address, "ipv4", "", "Fixed IPv4 address for first registration")
+	command.Flags().StringVar(&bridge, "bridge", "", "Appnet bridge (default or registered bridge if omitted)")
 	command.MarkFlagsRequiredTogether("project", "owner-uid", "ipv4")
 	command.MarkFlagsMutuallyExclusive("container-name", "pod-name")
 	return command
@@ -53,13 +54,14 @@ func newAttachCommand() *cobra.Command {
 
 func newDetachCommand() *cobra.Command {
 	var remove bool
+	var bridge string
 	command := &cobra.Command{
 		Use:          "detach <service>",
 		Short:        "Disconnect a stopped container or pod from the Appnet bridge",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(command *cobra.Command, args []string) error {
-			result, err := network.Detach(command.Context(), command.ErrOrStderr(), args[0], remove)
+			result, err := network.Detach(command.Context(), command.ErrOrStderr(), args[0], bridge, remove)
 			if err != nil {
 				return err
 			}
@@ -67,6 +69,7 @@ func newDetachCommand() *cobra.Command {
 		},
 	}
 	command.Flags().BoolVar(&remove, "remove", false, "Remove the service registration and release its IPv4 address")
+	command.Flags().StringVar(&bridge, "bridge", "", "Verify that the service belongs to this bridge before detaching")
 	return command
 }
 

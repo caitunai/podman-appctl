@@ -66,40 +66,13 @@ func generate(path string, mode Mode, defaults hostSettings) (result Result, res
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return result, fmt.Errorf("create configuration directory %q: %w", directory, err)
 	}
-	info, err := os.Lstat(directory)
-	if err != nil {
-		return result, fmt.Errorf("inspect configuration directory %q: %w", directory, err)
-	}
 	uid := uint32(os.Geteuid())
-	if !info.IsDir() || !protected(info, uid) {
-		return result, fmt.Errorf("configuration directory %q must be owned by the invoking user and writable only by its owner", directory)
-	}
-
-	root, err := os.OpenRoot(directory)
+	root, dir, openedInfo, err := openConfigDirectory(directory)
 	if err != nil {
-		return result, fmt.Errorf("open configuration directory %q: %w", directory, err)
+		return result, err
 	}
 	defer func() { _ = root.Close() }()
-	dir, err := root.Open(".")
-	if err != nil {
-		return result, fmt.Errorf("open directory for locking: %w", err)
-	}
 	defer func() { _ = dir.Close() }()
-	openedInfo, err := dir.Stat()
-	if err != nil {
-		return result, fmt.Errorf("inspect open configuration directory: %w", err)
-	}
-	if !os.SameFile(info, openedInfo) || !protected(openedInfo, uid) {
-		return result, fmt.Errorf("configuration directory %q changed while opening it", directory)
-	}
-	// All config writers lock the same directory through backup and publication.
-	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX); err != nil {
-		return result, fmt.Errorf("lock configuration directory: %w", err)
-	}
-	openedInfo, err = dir.Stat()
-	if err != nil {
-		return result, fmt.Errorf("inspect locked configuration directory: %w", err)
-	}
 
 	active, err := root.Lstat(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -124,6 +97,7 @@ func generate(path string, mode Mode, defaults hostSettings) (result Result, res
 	stamp := time.Now().UTC().Format(time.RFC3339)
 	gateway := defaults.Gateway
 	var originalResolver []byte
+	var bridges []bridgeSettings
 	if mode == Create && active != nil {
 		original, err := root.ReadFile(name)
 		if err != nil {
@@ -138,9 +112,16 @@ func generate(path string, mode Mode, defaults hostSettings) (result Result, res
 	}
 	if mode != Create {
 		if active != nil {
-			_, result.BackupPath, err = backupConfigFile(root, name, stamp)
+			var original []byte
+			original, result.BackupPath, err = backupConfigFile(root, name, stamp)
 			if err != nil {
 				return result, err
+			}
+			if previous, err := decodeHostConfig(bytes.NewReader(original), path); err == nil {
+				bridges = previous.Bridges
+				if len(bridges) != 0 {
+					defaults, gateway = previous.Host, previous.Host.Gateway
+				}
 			}
 		}
 		if resolver != nil {
@@ -156,6 +137,9 @@ func generate(path string, mode Mode, defaults hostSettings) (result Result, res
 		}
 	}
 	contents, missing := renderTemplate(defaults)
+	for _, bridge := range bridges {
+		contents = append(contents, renderBridge(bridge)...)
+	}
 	resolverContents, needsNameserver := renderResolver(gateway)
 	if mode == Preview {
 		result.Path, result.ResolverPath, err = publishPreviews(root, stamp, contents, resolverContents)
@@ -219,6 +203,47 @@ func generate(path string, mode Mode, defaults hostSettings) (result Result, res
 	result.Path = filepath.Join(directory, name)
 	result.MissingFields = missing
 	return result, nil
+}
+
+func openConfigDirectory(directory string) (_ *os.Root, _ *os.File, _ os.FileInfo, resultErr error) {
+	info, err := os.Lstat(directory)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("inspect configuration directory %q: %w", directory, err)
+	}
+	uid := uint32(os.Geteuid())
+	if !info.IsDir() || !protected(info, uid) {
+		return nil, nil, nil, fmt.Errorf("configuration directory %q must be owned by the invoking user and writable only by its owner", directory)
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("open configuration directory %q: %w", directory, err)
+	}
+	defer func() {
+		if resultErr != nil {
+			_ = root.Close()
+		}
+	}()
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("open directory for locking: %w", err)
+	}
+	defer func() {
+		if resultErr != nil {
+			_ = dir.Close()
+		}
+	}()
+	// All config writers lock the same directory through backup and publication.
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX); err != nil {
+		return nil, nil, nil, fmt.Errorf("lock configuration directory: %w", err)
+	}
+	openedInfo, err := dir.Stat()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("inspect locked configuration directory: %w", err)
+	}
+	if !os.SameFile(info, openedInfo) || !protected(openedInfo, uid) {
+		return nil, nil, nil, fmt.Errorf("configuration directory %q changed while opening it", directory)
+	}
+	return root, dir, openedInfo, nil
 }
 
 func backupConfigFile(root *os.Root, name, stamp string) ([]byte, string, error) {
@@ -294,10 +319,28 @@ func renderTemplate(defaults hostSettings) ([]byte, []string) {
 		"lan_interface": defaults.LANInterface,
 		"lan_address":   defaults.LANAddress,
 	}
+	overrides := make(map[string]string)
+	if defaults.Bridge != "" {
+		overrides["bridge"] = strconv.Quote(defaults.Bridge)
+	}
+	if defaults.BridgeGroup != 0 {
+		overrides["bridge_group"] = strconv.FormatInt(defaults.BridgeGroup, 10)
+	}
+	if defaults.VethGroup != 0 {
+		overrides["veth_group"] = strconv.FormatInt(defaults.VethGroup, 10)
+	}
+	if defaults.VethPrefix != "" {
+		overrides["veth_prefix"] = strconv.Quote(defaults.VethPrefix)
+	}
 	var rendered bytes.Buffer
 	rendered.Grow(len(defaultTemplate))
 	var missing []string
 	for line := range strings.Lines(string(defaultTemplate)) {
+		setting, _, _ := strings.Cut(line, " = ")
+		if value, ok := overrides[setting]; ok {
+			rendered.WriteString(setting + " = " + value + "\n")
+			continue
+		}
 		key, placeholder := strings.CutSuffix(line, " = \"\"\n")
 		if value, ok := fields[key]; placeholder && ok {
 			if value == "" {

@@ -8,6 +8,7 @@ type Registration struct {
 	OwnerUID      uint32     `json:"owner_uid"`
 	ContainerName string     `json:"container_name,omitempty"`
 	PodName       string     `json:"pod_name,omitempty"`
+	BridgeName    string     `json:"bridge_name,omitempty"`
 	IPv4          netip.Addr `json:"ipv4"`
 }
 

@@ -42,7 +42,7 @@ func TestPodAndContainerRegistrationsRoundTrip(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = root.Close() })
 	legacy := Registration{Project: "web", OwnerUID: 1000, ContainerName: "web", IPv4: netip.MustParseAddr("10.201.55.20")}
-	pod := Registration{Project: "web", OwnerUID: 1000, PodName: "web", IPv4: netip.MustParseAddr("10.201.55.21")}
+	pod := Registration{Project: "web", OwnerUID: 1000, PodName: "web", BridgeName: "br-backend", IPv4: netip.MustParseAddr("10.201.56.21")}
 	store := serviceStore{registryRoot: root, entries: map[string]Registration{"legacy": legacy, "frontend": pod}}
 	if err := store.saveRegistry(); err != nil {
 		t.Fatal(err)

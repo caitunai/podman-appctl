@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/caitunai/appnet/internal/config"
 )
 
 func TestDNATRegistryRoundTrip(t *testing.T) {
@@ -76,7 +78,9 @@ func TestDNATRulesUsePhysicalIngressAndExclusions(t *testing.T) {
 	forward := DNATForward{Protocol: "tcp", HostPort: 18000, Service: "web", ContainerPort: 8000}
 	forwards := map[forwardPort]DNATForward{forward.key(): forward}
 	const rule = ` fib daddr type local tcp dport 18000 counter dnat to 10.201.1.20:8000`
-	plan, err := buildDNAT(host, bridge, entries, forwards, interfaces)
+	networks := config.HostNetworks{host}
+	active := map[string]net.Interface{host.Bridge: bridge}
+	plan, err := buildDNAT(networks, active, entries, forwards, interfaces)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +103,7 @@ func TestDNATRulesUsePhysicalIngressAndExclusions(t *testing.T) {
 	}
 	forward.ExcludeInterfaces = []string{"eth1"}
 	forwards[forward.key()] = forward
-	plan, err = buildDNAT(host, bridge, entries, forwards, interfaces)
+	plan, err = buildDNAT(networks, active, entries, forwards, interfaces)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +113,7 @@ func TestDNATRulesUsePhysicalIngressAndExclusions(t *testing.T) {
 	if rules := plan.chains[1].rules; len(rules) != 2 || rules[0].command != `ip daddr 127.0.0.1`+forwardTo || rules[1].command != `ip daddr 172.30.9.55`+forwardTo {
 		t.Fatalf("host DNAT rules after exclusion = %v", rules)
 	}
-	if _, err := buildDNAT(host, bridge, nil, forwards, interfaces); err == nil || !strings.Contains(err.Error(), "unregistered service") {
+	if _, err := buildDNAT(networks, active, nil, forwards, interfaces); err == nil || !strings.Contains(err.Error(), "unregistered service") {
 		t.Fatalf("DNAT rules for an unregistered target returned %v", err)
 	}
 }
@@ -122,6 +126,40 @@ func TestWithdrawFinalDNATRule(t *testing.T) {
 	}
 	if err := applyNATTable(t.Context(), expectCommands(t, commands), "appnet_dnat", nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDNATUsesEachServicesRegisteredBridge(t *testing.T) {
+	primary := testHostNetwork()
+	backend := primary
+	backend.Bridge = "br-backend"
+	backend.Subnet = netip.MustParsePrefix("10.201.2.0/24")
+	backend.Gateway = netip.MustParsePrefix("10.201.2.1/24")
+	networks := config.HostNetworks{primary, backend}
+	active := map[string]net.Interface{
+		primary.Bridge: {Name: primary.Bridge, Index: 8},
+		backend.Bridge: {Name: backend.Bridge, Index: 9},
+	}
+	entries := map[string]Registration{
+		"web":     {IPv4: netip.MustParseAddr("10.201.1.20")},
+		"backend": {BridgeName: backend.Bridge, IPv4: netip.MustParseAddr("10.201.2.20")},
+	}
+	web := DNATForward{Protocol: "tcp", HostPort: 18000, ContainerPort: 8000, Service: "web"}
+	api := DNATForward{Protocol: "tcp", HostPort: 18001, ContainerPort: 8000, Service: "backend"}
+	forwards := map[forwardPort]DNATForward{web.key(): web, api.key(): api}
+	plan, err := buildDNAT(networks, active, entries, forwards, nil)
+	if err != nil || len(plan.bridges) != 2 || len(plan.chains[2].rules) != 2 {
+		t.Fatalf("DNAT plan = %+v, %v", plan, err)
+	}
+	for index, want := range []string{"snat to 10.201.1.1", "snat to 10.201.2.1"} {
+		if rule := plan.chains[2].rules[index].command; !strings.HasSuffix(rule, want) {
+			t.Errorf("postrouting rule = %q, want suffix %q", rule, want)
+		}
+	}
+	delete(active, backend.Bridge)
+	plan, err = buildDNAT(networks, active, entries, forwards, nil)
+	if err != nil || len(plan.bridges) != 1 || len(plan.chains[1].rules) != 1 || !strings.Contains(plan.chains[1].rules[0].command, "18000") {
+		t.Fatalf("DNAT plan with backend offline = %+v, %v", plan, err)
 	}
 }
 
@@ -181,8 +219,8 @@ func TestDNATDoesNotEnableLoopbackWhenFirewallSetupFails(t *testing.T) {
 	t.Cleanup(func() { _ = root.Close() })
 	store := serviceStore{runtimeRoot: root}
 	plan := dnatPlan{
-		bridge: net.Interface{Name: "br-app", Index: 9},
-		chains: []nftChain{{name: "loopback_guard", kind: "filter", hook: "prerouting", priority: -310}},
+		bridges: []net.Interface{{Name: "br-app", Index: 9}},
+		chains:  []nftChain{{name: "loopback_guard", kind: "filter", hook: "prerouting", priority: -310}},
 	}
 	failure := errors.New("cannot inspect firewall")
 	commands := []expectedCommand{{invocation: "nft -j -a list tables ip", err: failure}}

@@ -11,15 +11,25 @@ import (
 )
 
 // Check reports whether the configured host network is ready without changing it.
-func Check(ctx context.Context, log io.Writer) error {
+func Check(ctx context.Context, log io.Writer, bridge string) error {
 	if runtime.GOOS != "linux" {
 		return errors.New("checking the host network requires Linux")
 	}
-	host, err := config.LoadHost()
+	networks, err := config.LoadNetworks()
 	if err != nil {
 		return err
 	}
-	return check(ctx, host, loggedCommands(log))
+	selected, err := selectBridges(networks, bridge)
+	if err != nil {
+		return err
+	}
+	run := loggedCommands(log)
+	for _, host := range selected {
+		if err := check(ctx, host, run); err != nil {
+			return fmt.Errorf("check bridge %q: %w", host.Bridge, err)
+		}
+	}
+	return checkBridgeIsolation(ctx, networks, run)
 }
 
 func check(ctx context.Context, host config.HostNetwork, run commandRunner) error {

@@ -2,8 +2,11 @@ package network
 
 import (
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
+
+	"github.com/caitunai/appnet/internal/config"
 )
 
 func TestInitializeSNAT(t *testing.T) {
@@ -40,10 +43,26 @@ func TestInitializeSNAT(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			err := initializeSNAT(t.Context(), testHostNetwork(), expectCommands(t, test.commands))
+			err := initializeSNAT(t.Context(), config.HostNetworks{testHostNetwork()}, expectCommands(t, test.commands))
 			if test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
 				t.Errorf("initializeSNAT() returned %v, want %q", err, test.want)
 			}
 		})
 	}
+	t.Run("uses each bridge LAN settings in the same table", func(t *testing.T) {
+		secondary := testHostNetwork()
+		secondary.Bridge = "br-backend"
+		secondary.Subnet = netip.MustParsePrefix("10.201.56.0/24")
+		secondary.LANInterface = "eth1"
+		secondary.LANAddress = netip.MustParseAddr("192.168.60.20")
+		const rule = `oifname "eth1" ip saddr 10.201.56.0/24 counter snat to 192.168.60.20`
+		commands := []expectedCommand{
+			missing,
+			{invocation: install.invocation + "; add rule ip appnet_snat postrouting " + rule},
+			{invocation: listCommand, output: strings.Replace(readyTable, "\n\t}", "\n\t\t"+rule+"\n\t}", 1)},
+		}
+		if err := initializeSNAT(t.Context(), config.HostNetworks{testHostNetwork(), secondary}, expectCommands(t, commands)); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

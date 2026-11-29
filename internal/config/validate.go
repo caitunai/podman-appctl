@@ -28,8 +28,17 @@ const (
 var vethPrefixPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,2}$`)
 
 type hostConfig struct {
-	Version int64        `mapstructure:"version"`
-	Host    hostSettings `mapstructure:"host"`
+	Version int64            `mapstructure:"version"`
+	Host    hostSettings     `mapstructure:"host"`
+	Bridges []bridgeSettings `mapstructure:"bridges"`
+}
+
+type bridgeSettings struct {
+	Bridge       string `mapstructure:"bridge"`
+	Subnet       string `mapstructure:"subnet"`
+	Gateway      string `mapstructure:"gateway"`
+	LANInterface string `mapstructure:"lan_interface"`
+	LANAddress   string `mapstructure:"lan_address"`
 }
 
 type hostSettings struct {
@@ -55,26 +64,47 @@ type HostNetwork struct {
 	LANAddress   netip.Addr
 }
 
-// LoadHost reads the active configuration from the root-owned configuration directory.
-func LoadHost() (HostNetwork, error) {
+// HostNetworks contains the default bridge followed by any additional bridges.
+type HostNetworks []HostNetwork
+
+// Bridge returns the named bridge. An empty name selects the default bridge.
+func (networks HostNetworks) Bridge(name string) (HostNetwork, error) {
+	for _, network := range networks {
+		if name == "" || network.Bridge == name {
+			return network, nil
+		}
+	}
+	return HostNetwork{}, fmt.Errorf("Appnet bridge %q is not configured", name)
+}
+
+// LoadNetworks reads the active configuration from the root-owned configuration directory.
+func LoadNetworks() (HostNetworks, error) {
 	dir := filepath.Dir(DefaultPath)
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return HostNetwork{}, fmt.Errorf("inspect host configuration directory %q: %w", dir, err)
+		return nil, fmt.Errorf("inspect host configuration directory %q: %w", dir, err)
 	}
 	if !info.IsDir() || !protected(info, 0) {
-		return HostNetwork{}, fmt.Errorf("host configuration directory %q must be owned by root and writable only by root", dir)
+		return nil, fmt.Errorf("host configuration directory %q must be owned by root and writable only by root", dir)
 	}
-	return loadHost(DefaultPath, true)
+	return loadNetworks(DefaultPath, true)
 }
 
 // Validate checks a host TOML file without reading or changing host network state.
 func Validate(path string) error {
-	_, err := loadHost(path, false)
+	_, err := loadNetworks(path, false)
 	return err
 }
 
 func loadHost(path string, active bool) (HostNetwork, error) {
+	networks, err := loadNetworks(path, active)
+	if err != nil {
+		return HostNetwork{}, err
+	}
+	return networks.Bridge("")
+}
+
+func loadNetworks(path string, active bool) (HostNetworks, error) {
 	// Nonblocking open lets us reject named pipes without waiting for a writer.
 	flags := os.O_RDONLY | unix.O_NONBLOCK
 	if active {
@@ -82,29 +112,29 @@ func loadHost(path string, active bool) (HostNetwork, error) {
 	}
 	file, err := os.OpenFile(path, flags, 0)
 	if err != nil {
-		return HostNetwork{}, fmt.Errorf("open host configuration %q: %w", path, err)
+		return nil, fmt.Errorf("open host configuration %q: %w", path, err)
 	}
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
-		return HostNetwork{}, fmt.Errorf("inspect host configuration %q: %w", path, err)
+		return nil, fmt.Errorf("inspect host configuration %q: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
-		return HostNetwork{}, fmt.Errorf("host configuration %q must be a regular file", path)
+		return nil, fmt.Errorf("host configuration %q must be a regular file", path)
 	}
 	if active && !protected(info, 0) {
-		return HostNetwork{}, fmt.Errorf("host configuration %q must be owned by root and writable only by root", path)
+		return nil, fmt.Errorf("host configuration %q must be owned by root and writable only by root", path)
 	}
 
 	settings, err := decodeHostConfig(file, path)
 	if err != nil {
-		return HostNetwork{}, err
+		return nil, err
 	}
-	host, err := settings.Host.network()
+	networks, err := settings.networks()
 	if err != nil {
-		return HostNetwork{}, fmt.Errorf("validate host configuration %q: %w", path, err)
+		return nil, fmt.Errorf("validate host configuration %q: %w", path, err)
 	}
-	return host, nil
+	return networks, nil
 }
 
 func decodeHostConfig(contents io.Reader, path string) (hostConfig, error) {
@@ -150,7 +180,7 @@ func (d hostTOMLDecoder) Decode(data []byte, values map[string]any) error {
 	// Check the original TOML values before Viper folds keys, flattens empty tables,
 	// or coerces scalar types during struct decoding.
 	for key := range values {
-		if key != "version" && key != "host" {
+		if key != "version" && key != "host" && key != "bridges" {
 			return fmt.Errorf("unknown field %q", key)
 		}
 	}
@@ -176,7 +206,87 @@ func (d hostTOMLDecoder) Decode(data []byte, values map[string]any) error {
 			}
 		}
 	}
+	if raw, exists := values["bridges"]; exists {
+		bridges, ok := raw.([]any)
+		if !ok {
+			return errors.New("bridges must be an array of tables")
+		}
+		for _, bridge := range bridges {
+			fields, ok := bridge.(map[string]any)
+			if !ok {
+				return errors.New("each additional bridge must be a table")
+			}
+			for _, key := range []string{"bridge", "subnet", "gateway"} {
+				if _, ok := fields[key].(string); !ok {
+					return fmt.Errorf("bridges.%s is required and must be a string", key)
+				}
+			}
+			_, hasInterface := fields["lan_interface"]
+			_, hasAddress := fields["lan_address"]
+			if hasInterface != hasAddress {
+				return errors.New("bridges.lan_interface and bridges.lan_address must be set together")
+			}
+			for key, value := range fields {
+				switch key {
+				case "bridge", "subnet", "gateway":
+				case "lan_interface", "lan_address":
+					if text, ok := value.(string); !ok || text == "" {
+						return fmt.Errorf("bridges.%s must be a non-empty string", key)
+					}
+				default:
+					return fmt.Errorf("unknown field bridges.%s", key)
+				}
+			}
+		}
+	}
 	return nil
+}
+
+func (settings hostConfig) networks() (HostNetworks, error) {
+	primary, err := settings.Host.network()
+	if err != nil {
+		return nil, err
+	}
+	networks := HostNetworks{primary}
+	for _, bridge := range settings.Bridges {
+		extra := settings.Host
+		extra.Bridge, extra.Subnet, extra.Gateway = bridge.Bridge, bridge.Subnet, bridge.Gateway
+		if bridge.LANInterface != "" || bridge.LANAddress != "" {
+			extra.LANInterface, extra.LANAddress = bridge.LANInterface, bridge.LANAddress
+		}
+		network, err := extra.network()
+		if err != nil {
+			return nil, fmt.Errorf("bridge %q: %w", bridge.Bridge, err)
+		}
+		for _, existing := range networks {
+			if existing.Bridge == network.Bridge {
+				return nil, fmt.Errorf("duplicate bridge name %q", network.Bridge)
+			}
+			if existing.Subnet.Overlaps(network.Subnet) {
+				return nil, fmt.Errorf("bridge %q subnet %s overlaps bridge %q subnet %s", network.Bridge, network.Subnet, existing.Bridge, existing.Subnet)
+			}
+		}
+		networks = append(networks, network)
+	}
+	if len(networks) > 1 {
+		for _, network := range networks {
+			if strings.ContainsRune(network.Bridge, '"') || strings.HasSuffix(network.Bridge, "*") {
+				return nil, fmt.Errorf("bridge %q cannot contain a double quote or end in '*' when bridge isolation is configured", network.Bridge)
+			}
+			for _, other := range networks {
+				if network.Bridge == other.Bridge {
+					continue
+				}
+				if network.LANInterface == other.Bridge {
+					return nil, fmt.Errorf("bridge %q cannot use Appnet bridge %q as its LAN interface", network.Bridge, other.Bridge)
+				}
+				if other.Subnet.Contains(network.LANAddress) {
+					return nil, fmt.Errorf("LAN address %s of bridge %q overlaps bridge %q subnet %s", network.LANAddress, network.Bridge, other.Bridge, other.Subnet)
+				}
+			}
+		}
+	}
+	return networks, nil
 }
 
 func (h hostSettings) network() (HostNetwork, error) {

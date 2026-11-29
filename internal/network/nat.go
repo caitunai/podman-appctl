@@ -46,7 +46,11 @@ func nftInterfaceRule(direction string, iface net.Interface, expression string) 
 }
 
 func applyNATTable(ctx context.Context, run commandRunner, name string, chains []nftChain) error {
-	output, err := run(ctx, "nft", "-j", "-a", "list", "tables", "ip")
+	return applyNFTTable(ctx, run, "ip", name, chains)
+}
+
+func applyNFTTable(ctx context.Context, run commandRunner, family, name string, chains []nftChain) error {
+	output, err := run(ctx, "nft", "-j", "-a", "list", "tables", family)
 	if err != nil {
 		return err
 	}
@@ -62,23 +66,14 @@ func applyNATTable(ctx context.Context, run commandRunner, name string, chains [
 	if err := json.Unmarshal(output, &tables); err != nil {
 		return fmt.Errorf("decode nftables table inventory: %w", err)
 	}
-	table := "ip " + name
+	table := family + " " + name
 	header := "table " + table + " { " + appnetNATComment + " "
-	var expected strings.Builder
-	expected.WriteString(header)
-	for _, chain := range chains {
-		fmt.Fprintf(&expected, "chain %s { %s", chain.name, chain.definition())
-		for _, rule := range chain.rules {
-			fmt.Fprintf(&expected, " %s", rule.listing)
-		}
-		expected.WriteString(" } ")
-	}
-	expected.WriteByte('}')
+	expected := expectedNFTTable(header, chains)
 
-	list := []string{"-n", "-s", "-y", "list", "table", "ip", name}
+	list := []string{"-n", "-s", "-y", "list", "table", family, name}
 	var transaction strings.Builder
 	for _, entry := range tables.Nftables {
-		if entry.Table.Family != "ip" || entry.Table.Name != name {
+		if entry.Table.Family != family || entry.Table.Name != name {
 			continue
 		}
 		output, err := run(ctx, "nft", list...)
@@ -86,7 +81,7 @@ func applyNATTable(ctx context.Context, run commandRunner, name string, chains [
 			return err
 		}
 		current := compactNATTable(output)
-		if len(chains) != 0 && current == expected.String() {
+		if len(chains) != 0 && current == expected {
 			return nil
 		}
 		if !strings.HasPrefix(current, header) {
@@ -99,7 +94,7 @@ func applyNATTable(ctx context.Context, run commandRunner, name string, chains [
 			return fmt.Errorf("nftables table %s did not report a handle", table)
 		}
 		// Deleting by handle protects an unrelated table created after inspection.
-		fmt.Fprintf(&transaction, "delete table ip handle %d; ", entry.Table.Handle)
+		fmt.Fprintf(&transaction, "delete table %s handle %d; ", family, entry.Table.Handle)
 		break
 	}
 	if len(chains) == 0 {
@@ -124,10 +119,27 @@ func applyNATTable(ctx context.Context, run commandRunner, name string, chains [
 	if err != nil {
 		return err
 	}
-	if compactNATTable(output) != expected.String() {
+	if compactNATTable(output) != expected {
+		if family != "ip" {
+			return fmt.Errorf("nftables table %s does not contain the expected configuration", table)
+		}
 		return fmt.Errorf("nftables table %s does not contain the expected NAT configuration", table)
 	}
 	return nil
+}
+
+func expectedNFTTable(header string, chains []nftChain) string {
+	var expected strings.Builder
+	expected.WriteString(header)
+	for _, chain := range chains {
+		fmt.Fprintf(&expected, "chain %s { %s", chain.name, chain.definition())
+		for _, rule := range chain.rules {
+			fmt.Fprintf(&expected, " %s", rule.listing)
+		}
+		expected.WriteString(" } ")
+	}
+	expected.WriteByte('}')
+	return expected.String()
 }
 
 func compactNATTable(output []byte) string {

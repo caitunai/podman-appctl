@@ -15,7 +15,7 @@ veth_group = 1095782486
 # 宿主机端 veth 使用此前缀加随机后缀。前缀为 1 到 3 个 ASCII 字母或数字，以字母开头。
 veth_prefix = "ap"
 
-# 每台主机分配独立的 IPv4 容器子网，网关为 bridge 在子网内的地址。
+# 每座 bridge 使用独立的 IPv4 容器子网，网关为 bridge 在子网内的地址。
 # appnet config 会复用可确认的 br-app 地址，或从 10.201.0.0/16 中建议一个不与本机网段重叠的 /24。
 # caitun001 示例：subnet 为 10.201.1.0/24，gateway 为 10.201.1.1。
 # caitun002 示例：subnet 为 10.201.2.0/24，gateway 为 10.201.2.1。
@@ -26,3 +26,6 @@ gateway = ""
 # lan_interface 示例：ens18。lan_address 示例：172.17.37.116。
 lan_interface = ""
 lan_address = ""
+
+# 可用 appnet config add-bridge 增加 [[bridges]]，每项填写 bridge、subnet 和 gateway。
+# 额外 bridge 可同时设置 lan_interface 和 lan_address，省略时继承上方的出口设置。

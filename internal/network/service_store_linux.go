@@ -97,7 +97,8 @@ func decodeAttachments(data []byte) (map[string]attachment, error) {
 		if !hostVethName.MatchString(current.HostInterface) || !containerID.MatchString(current.ContainerID) || current.NetNS.Inode == 0 ||
 			current.Bridge == "" || current.CIDR.Addr() != current.Registration.IPv4 || !current.Gateway.Is4() || !current.CIDR.Contains(current.Gateway) ||
 			current.VethGroup > math.MaxInt32 || (current.PodID == "") != (current.Registration.PodName == "") ||
-			current.PodID != "" && (!containerID.MatchString(current.PodID) || current.PodID == current.ContainerID) {
+			current.PodID != "" && (!containerID.MatchString(current.PodID) || current.PodID == current.ContainerID) ||
+			current.Registration.BridgeName != "" && current.Registration.BridgeName != current.Bridge {
 			return nil, fmt.Errorf("invalid attachment record for service %q", service)
 		}
 		if current.VethGroup == 0 {
@@ -107,6 +108,20 @@ func decodeAttachments(data []byte) (map[string]attachment, error) {
 		}
 	}
 	return attachments, nil
+}
+
+func (store *serviceStore) checkRegisteredBridges(networks config.HostNetworks) error {
+	for service, entry := range store.entries {
+		if _, err := networks.Bridge(entry.BridgeName); err != nil {
+			return fmt.Errorf("registered service %q: %w", service, err)
+		}
+	}
+	for service, attached := range store.attachments {
+		if _, err := networks.Bridge(attached.Bridge); err != nil {
+			return fmt.Errorf("detach service %q before removing its bridge: %w", service, err)
+		}
+	}
+	return nil
 }
 
 func (store *serviceStore) close() {
@@ -186,7 +201,9 @@ func decodeRegistry(data []byte) (map[string]Registration, error) {
 	}
 	for service, value := range services {
 		fields, ok := value.(map[string]any)
-		if !ok || len(fields) != 4 {
+		bridge, hasBridge := fields["bridge"]
+		bridgeName, bridgeOK := bridge.(string)
+		if !ok || len(fields) != 4 && len(fields) != 5 || hasBridge && (!bridgeOK || bridgeName == "") || len(fields) == 5 && !hasBridge {
 			return nil, fmt.Errorf("invalid fields for service %q", service)
 		}
 		project, projectOK := fields["project"].(string)
@@ -201,7 +218,7 @@ func decodeRegistry(data []byte) (map[string]Registration, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid IPv4 address for service %q: %w", service, err)
 		}
-		entry := Registration{Project: project, OwnerUID: uint32(uid), ContainerName: container, PodName: pod, IPv4: addr}
+		entry := Registration{Project: project, OwnerUID: uint32(uid), ContainerName: container, PodName: pod, BridgeName: bridgeName, IPv4: addr}
 		if err := entry.validate(service); err != nil {
 			return nil, err
 		}
@@ -235,6 +252,9 @@ func (store *serviceStore) saveRegistry() error {
 			fields["pod_name"] = entry.PodName
 		} else {
 			fields["container_name"] = entry.ContainerName
+		}
+		if entry.BridgeName != "" {
+			fields["bridge"] = entry.BridgeName
 		}
 		services[name] = fields
 	}

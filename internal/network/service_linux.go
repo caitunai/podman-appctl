@@ -110,7 +110,7 @@ func authorizeService(caller uint32, service string, entry Registration) error {
 }
 
 // Attach connects a registered service and returns its effective network settings.
-func Attach(ctx context.Context, log io.Writer, service string, requested *Registration) (ServiceNetwork, error) {
+func Attach(ctx context.Context, log io.Writer, service, bridge string, requested *Registration) (ServiceNetwork, error) {
 	caller, err := serviceCaller()
 	if err != nil {
 		return ServiceNetwork{}, err
@@ -131,25 +131,43 @@ func Attach(ctx context.Context, log io.Writer, service string, requested *Regis
 		return ServiceNetwork{}, err
 	}
 	defer store.close()
-	result, err := store.attach(ctx, serviceCommands{log: log}, caller, service, requested)
+	result, err := store.attach(ctx, serviceCommands{log: log}, caller, service, bridge, requested)
 	if err != nil {
 		return ServiceNetwork{}, fmt.Errorf("attach service %q: %w", service, err)
 	}
 	return result, nil
 }
 
-func (store *serviceStore) attach(ctx context.Context, commands serviceCommands, caller uint32, service string, requested *Registration) (_ ServiceNetwork, resultErr error) {
+func (store *serviceStore) attach(ctx context.Context, commands serviceCommands, caller uint32, service, bridge string, requested *Registration) (_ ServiceNetwork, resultErr error) {
 	entry, registered := store.entries[service]
 	if !registered {
 		if requested == nil {
 			return ServiceNetwork{}, errors.New("service is not registered")
 		}
 		entry = *requested
-	} else if requested != nil && *requested != entry {
-		return ServiceNetwork{}, errors.New("registration differs from the existing entry")
+	} else if requested != nil {
+		candidate := *requested
+		candidate.BridgeName = entry.BridgeName
+		if candidate != entry {
+			return ServiceNetwork{}, errors.New("registration differs from the existing entry")
+		}
 	}
 	if err := authorizeService(caller, service, entry); err != nil {
 		return ServiceNetwork{}, err
+	}
+	networks, err := config.LoadNetworks()
+	if err != nil {
+		return ServiceNetwork{}, err
+	}
+	if !registered && bridge != "" && bridge != networks[0].Bridge {
+		entry.BridgeName = bridge
+	}
+	host, err := networks.Bridge(entry.BridgeName)
+	if err != nil {
+		return ServiceNetwork{}, err
+	}
+	if bridge != "" && bridge != host.Bridge {
+		return ServiceNetwork{}, fmt.Errorf("service %q belongs to bridge %q, not %q", service, host.Bridge, bridge)
 	}
 	publishDNS := validServiceDNSName(service)
 	if !publishDNS {
@@ -169,14 +187,13 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 			return ServiceNetwork{}, fmt.Errorf("registration conflicts with the runtime record for %q", name)
 		}
 	}
-	host, err := config.LoadHost()
-	if err != nil {
-		return ServiceNetwork{}, err
-	}
 	if !usableContainerIPv4(host, entry.IPv4) {
 		return ServiceNetwork{}, fmt.Errorf("IPv4 address %s is not available for a service in %s", entry.IPv4, host.Subnet)
 	}
 	if err := check(ctx, host, commands.host); err != nil {
+		return ServiceNetwork{}, err
+	}
+	if err := checkBridgeIsolation(ctx, networks, commands.host); err != nil {
 		return ServiceNetwork{}, err
 	}
 	client, err := newPodmanClient(entry.OwnerUID, commands.log)
@@ -355,7 +372,7 @@ func (store *serviceStore) rollbackAttachment(ctx context.Context, commands serv
 }
 
 // Detach disconnects a stopped service and optionally removes its registration.
-func Detach(ctx context.Context, log io.Writer, service string, remove bool) (ServiceNetwork, error) {
+func Detach(ctx context.Context, log io.Writer, service, bridge string, remove bool) (ServiceNetwork, error) {
 	caller, err := serviceCaller()
 	if err != nil {
 		return ServiceNetwork{}, err
@@ -371,14 +388,14 @@ func Detach(ctx context.Context, log io.Writer, service string, remove bool) (Se
 		return ServiceNetwork{}, err
 	}
 	defer store.close()
-	result, err := store.detach(ctx, serviceCommands{log: log}, caller, service, remove)
+	result, err := store.detach(ctx, serviceCommands{log: log}, caller, service, bridge, remove)
 	if err != nil {
 		return ServiceNetwork{}, fmt.Errorf("detach service %q: %w", service, err)
 	}
 	return result, nil
 }
 
-func (store *serviceStore) detach(ctx context.Context, commands serviceCommands, caller uint32, service string, remove bool) (ServiceNetwork, error) {
+func (store *serviceStore) detach(ctx context.Context, commands serviceCommands, caller uint32, service, bridge string, remove bool) (ServiceNetwork, error) {
 	entry, registered := store.entries[service]
 	current, recorded := store.attachments[service]
 	if !registered {
@@ -389,6 +406,21 @@ func (store *serviceStore) detach(ctx context.Context, commands serviceCommands,
 	}
 	if err := authorizeService(caller, service, entry); err != nil {
 		return ServiceNetwork{}, err
+	}
+	if bridge != "" {
+		actual := entry.BridgeName
+		if recorded {
+			actual = current.Bridge
+		} else if actual == "" {
+			networks, err := config.LoadNetworks()
+			if err != nil {
+				return ServiceNetwork{}, err
+			}
+			actual = networks[0].Bridge
+		}
+		if bridge != actual {
+			return ServiceNetwork{}, fmt.Errorf("service %q belongs to bridge %q, not %q", service, actual, bridge)
+		}
 	}
 	if remove {
 		forwards, err := store.loadForwards()

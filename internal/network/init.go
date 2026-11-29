@@ -5,10 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"net/netip"
-	"os"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,39 +55,15 @@ type hostReadiness struct {
 	forwarding   bool
 }
 
-// Initialize prepares the configured host network, SNAT, and the applicable DNS listener.
-func Initialize(ctx context.Context, log io.Writer) error {
-	if runtime.GOOS != "linux" {
-		return errors.New("initializing the host network requires Linux")
+func selectBridges(networks config.HostNetworks, bridge string) (config.HostNetworks, error) {
+	if bridge == "" {
+		return networks, nil
 	}
-	if os.Geteuid() != 0 {
-		return errors.New("initializing the host network requires root")
-	}
-	host, err := config.LoadHost()
+	host, err := networks.Bridge(bridge)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	run := loggedCommands(log)
-	if err := initialize(ctx, host, run); err != nil {
-		return err
-	}
-	if err := initializeSNAT(ctx, host, run); err != nil {
-		return fmt.Errorf("configure Appnet IPv4 SNAT: %w", err)
-	}
-	if err := initializeDNAT(ctx, host, run); err != nil {
-		return fmt.Errorf("restore Appnet IPv4 DNAT: %w", err)
-	}
-	if err := pruneServiceHosts(); err != nil {
-		return fmt.Errorf("prune stale Appnet records in /etc/hosts: %w", err)
-	}
-	usesStub, err := usesResolvedStub("/etc/resolv.conf", "/run/systemd/resolve/stub-resolv.conf")
-	if err != nil || !usesStub {
-		return err
-	}
-	if err := initializeResolvedDNS(ctx, host.Gateway.Addr(), "/etc/systemd/resolved.conf.d", run); err != nil {
-		return fmt.Errorf("configure systemd-resolved DNS: %w", err)
-	}
-	return nil
+	return config.HostNetworks{host}, nil
 }
 
 func initialize(ctx context.Context, host config.HostNetwork, run commandRunner) error {

@@ -65,7 +65,7 @@ func TestInitializeResolvedDNS(t *testing.T) {
 	restartErr := errors.New("restart failed")
 	gateway := netip.MustParseAddr("10.201.55.1")
 	dropIn := filepath.Join(dir, resolvedDropIn)
-	if err := initializeResolvedDNS(t.Context(), gateway, dir, expectCommands(t, []expectedCommand{{invocation: restart.invocation, err: restartErr}})); !errors.Is(err, restartErr) {
+	if err := initializeResolvedDNS(t.Context(), []netip.Addr{gateway}, dir, expectCommands(t, []expectedCommand{{invocation: restart.invocation, err: restartErr}})); !errors.Is(err, restartErr) {
 		t.Fatalf("initializeResolvedDNS() = %v, want %v", err, restartErr)
 	}
 	want := resolvedDropInPrefix + "10.201.55.1\n"
@@ -73,21 +73,22 @@ func TestInitializeResolvedDNS(t *testing.T) {
 		t.Fatalf("drop-in = %q, %v, want %q, nil", data, err, want)
 	}
 	// The retry sees the saved configuration but still applies it if the listener is missing.
-	if err := initializeResolvedDNS(t.Context(), gateway, dir, expectCommands(t, []expectedCommand{mainPID, otherAddress, restart, mainPID, ready})); err != nil {
+	if err := initializeResolvedDNS(t.Context(), []netip.Addr{gateway}, dir, expectCommands(t, []expectedCommand{mainPID, otherAddress, restart, mainPID, ready})); err != nil {
 		t.Fatal(err)
 	}
-	if err := initializeResolvedDNS(t.Context(), gateway, dir, expectCommands(t, []expectedCommand{mainPID, ready})); err != nil {
+	if err := initializeResolvedDNS(t.Context(), []netip.Addr{gateway}, dir, expectCommands(t, []expectedCommand{mainPID, ready})); err != nil {
 		t.Fatal(err)
 	}
-	if err := initializeResolvedDNS(t.Context(), gateway, dir, expectCommands(t, []expectedCommand{mainPID, wrongOwner, restart, mainPID, wrongOwner})); err == nil || !strings.Contains(err.Error(), "not listening on both UDP and TCP") {
+	if err := initializeResolvedDNS(t.Context(), []netip.Addr{gateway}, dir, expectCommands(t, []expectedCommand{mainPID, wrongOwner, restart, mainPID, wrongOwner})); err == nil || !strings.Contains(err.Error(), "not listening on both UDP and TCP") {
 		t.Fatalf("initializeResolvedDNS() = %v, want a listener ownership error", err)
 	}
 	newGateway := netip.MustParseAddr("10.201.56.1")
 	newReady := expectedCommand{invocation: socketsCommand, output: strings.ReplaceAll(ready.output, "10.201.55.1", newGateway.String())}
-	if err := initializeResolvedDNS(t.Context(), newGateway, dir, expectCommands(t, []expectedCommand{restart, mainPID, newReady})); err != nil {
+	newReady.output = ready.output + newReady.output
+	if err := initializeResolvedDNS(t.Context(), []netip.Addr{gateway, newGateway}, dir, expectCommands(t, []expectedCommand{restart, mainPID, newReady})); err != nil {
 		t.Fatal(err)
 	}
-	want = resolvedDropInPrefix + "10.201.56.1\n"
+	want = resolvedDropInPrefix + "10.201.55.1\n" + resolvedExtra + "10.201.56.1\n"
 	if data, err := os.ReadFile(dropIn); err != nil || string(data) != want {
 		t.Fatalf("drop-in = %q, %v, want %q, nil", data, err, want)
 	}
@@ -95,7 +96,7 @@ func TestInitializeResolvedDNS(t *testing.T) {
 	if err := os.WriteFile(dropIn, []byte(adminConfig), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := initializeResolvedDNS(t.Context(), gateway, dir, expectCommands(t, nil)); err == nil || !strings.Contains(err.Error(), "not managed by Appnet") {
+	if err := initializeResolvedDNS(t.Context(), []netip.Addr{gateway}, dir, expectCommands(t, nil)); err == nil || !strings.Contains(err.Error(), "not managed by Appnet") {
 		t.Fatalf("initializeResolvedDNS() = %v, want a drop-in ownership error", err)
 	}
 	if data, err := os.ReadFile(dropIn); err != nil || string(data) != adminConfig {

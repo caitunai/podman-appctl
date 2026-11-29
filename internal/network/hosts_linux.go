@@ -103,12 +103,7 @@ func setServiceHost(service string, addr netip.Addr) error {
 }
 
 // The service registry lock also serializes edits to Appnet's hosts records.
-func pruneServiceHosts() error {
-	store, err := openServiceStore(registryDirectory, runtimeDirectory)
-	if err != nil {
-		return err
-	}
-	defer store.close()
+func (store *serviceStore) pruneServiceHosts() error {
 	return editHosts(func(contents string) (string, error) {
 		return store.attachedServiceHosts(contents), nil
 	})

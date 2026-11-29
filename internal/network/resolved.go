@@ -17,7 +17,9 @@ import (
 const (
 	resolvedUnit         = "systemd-resolved.service"
 	resolvedDropIn       = "60-appnet-dns.conf"
-	resolvedDropInPrefix = "# Managed by Appnet.\n[Resolve]\nDNSStubListenerExtra="
+	resolvedDropInHeader = "# Managed by Appnet.\n[Resolve]\n"
+	resolvedExtra        = "DNSStubListenerExtra="
+	resolvedDropInPrefix = resolvedDropInHeader + resolvedExtra
 )
 
 func usesResolvedStub(resolvConf, stub string) (bool, error) {
@@ -39,7 +41,7 @@ func usesResolvedStub(resolvConf, stub string) (bool, error) {
 	return filepath.Clean(target) == stub, nil
 }
 
-func initializeResolvedDNS(ctx context.Context, gateway netip.Addr, directory string, run commandRunner) error {
+func initializeResolvedDNS(ctx context.Context, gateways []netip.Addr, directory string, run commandRunner) error {
 	if err := os.MkdirAll(directory, 0o755); err != nil {
 		return fmt.Errorf("create resolved configuration directory: %w", err)
 	}
@@ -48,12 +50,12 @@ func initializeResolvedDNS(ctx context.Context, gateway netip.Addr, directory st
 		return fmt.Errorf("open resolved configuration directory: %w", err)
 	}
 	defer func() { _ = root.Close() }()
-	changed, err := writeResolvedDropIn(root, gateway)
+	changed, err := writeResolvedDropIn(root, gateways)
 	if err != nil {
 		return fmt.Errorf("write %q: %w", filepath.Join(directory, resolvedDropIn), err)
 	}
 	if !changed {
-		ready, err := resolvedListening(ctx, gateway, run)
+		ready, err := resolvedListening(ctx, gateways, run)
 		if err != nil || ready {
 			return err
 		}
@@ -61,18 +63,23 @@ func initializeResolvedDNS(ctx context.Context, gateway netip.Addr, directory st
 	if _, err := run(ctx, "systemctl", "restart", resolvedUnit); err != nil {
 		return err
 	}
-	ready, err := resolvedListening(ctx, gateway, run)
+	ready, err := resolvedListening(ctx, gateways, run)
 	if err != nil {
 		return err
 	}
 	if !ready {
-		return fmt.Errorf("%s is not listening on both UDP and TCP at %s:53", resolvedUnit, gateway)
+		return fmt.Errorf("%s is not listening on both UDP and TCP port 53 at the configured gateways %v", resolvedUnit, gateways)
 	}
 	return nil
 }
 
-func writeResolvedDropIn(root *os.Root, gateway netip.Addr) (bool, error) {
-	want := resolvedDropInPrefix + gateway.String() + "\n"
+func writeResolvedDropIn(root *os.Root, gateways []netip.Addr) (bool, error) {
+	var desired strings.Builder
+	desired.WriteString(resolvedDropInHeader)
+	for _, gateway := range gateways {
+		fmt.Fprintf(&desired, "%s%s\n", resolvedExtra, gateway)
+	}
+	want := desired.String()
 	info, err := root.Lstat(resolvedDropIn)
 	if errors.Is(err, os.ErrNotExist) {
 		err = atomicfile.Write(root, resolvedDropIn, []byte(want), 0o644, false)
@@ -92,16 +99,21 @@ func writeResolvedDropIn(root *os.Root, gateway netip.Addr) (bool, error) {
 	if current == want {
 		return false, nil
 	}
-	previousGateway, managed := strings.CutPrefix(current, resolvedDropInPrefix)
-	previousGateway, complete := strings.CutSuffix(previousGateway, "\n")
-	if addr, err := netip.ParseAddr(previousGateway); !managed || !complete || err != nil || !addr.Is4() {
+	previous, managed := strings.CutPrefix(current, resolvedDropInHeader)
+	if !managed || previous == "" || !strings.HasSuffix(previous, "\n") {
 		return false, errors.New("existing drop-in is not managed by Appnet")
+	}
+	for line := range strings.Lines(previous) {
+		value, extra := strings.CutPrefix(strings.TrimSuffix(line, "\n"), resolvedExtra)
+		if addr, err := netip.ParseAddr(value); !extra || err != nil || !addr.Is4() {
+			return false, errors.New("existing drop-in is not managed by Appnet")
+		}
 	}
 	err = atomicfile.Write(root, resolvedDropIn, []byte(want), 0o644, true)
 	return err == nil, err
 }
 
-func resolvedListening(ctx context.Context, gateway netip.Addr, run commandRunner) (bool, error) {
+func resolvedListening(ctx context.Context, gateways []netip.Addr, run commandRunner) (bool, error) {
 	output, err := run(ctx, "systemctl", "show", "--property=MainPID", "--value", resolvedUnit)
 	if err != nil {
 		return false, err
@@ -117,20 +129,30 @@ func resolvedListening(ctx context.Context, gateway netip.Addr, run commandRunne
 	if err != nil {
 		return false, err
 	}
-	endpoint := net.JoinHostPort(gateway.String(), "53")
+	endpoints := make(map[string]uint8, len(gateways))
+	for _, gateway := range gateways {
+		endpoints[net.JoinHostPort(gateway.String(), "53")] = 0
+	}
 	owner := ",pid=" + strconv.Itoa(pid) + ","
-	var udp, tcp bool
 	for line := range strings.Lines(string(output)) {
 		fields := strings.Fields(line)
-		if len(fields) < 6 || fields[4] != endpoint || !strings.Contains(line, owner) {
+		if len(fields) < 6 || !strings.Contains(line, owner) {
+			continue
+		}
+		if _, expected := endpoints[fields[4]]; !expected {
 			continue
 		}
 		switch fields[0] {
 		case "udp":
-			udp = true
+			endpoints[fields[4]] |= 1
 		case "tcp":
-			tcp = true
+			endpoints[fields[4]] |= 2
 		}
 	}
-	return udp && tcp, nil
+	for _, protocols := range endpoints {
+		if protocols != 3 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
