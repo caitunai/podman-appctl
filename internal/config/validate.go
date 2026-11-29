@@ -79,7 +79,7 @@ func (networks HostNetworks) Bridge(name string) (HostNetwork, error) {
 	if name == "" {
 		return HostNetwork{}, errors.New("no default Appnet bridge is configured, specify --bridge")
 	}
-	return HostNetwork{}, fmt.Errorf("Appnet bridge %q is not configured", name)
+	return HostNetwork{}, fmt.Errorf("bridge %q is not configured for Appnet", name)
 }
 
 // LoadNetworks reads the active configuration from the root-owned configuration directory.

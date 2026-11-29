@@ -154,11 +154,21 @@ func resolveDNAT(ctx context.Context, run commandRunner, networks config.HostNet
 	if err != nil {
 		return dnatPlan{}, err
 	}
+	active, err := activeDNATBridges(state, networks)
+	if err != nil {
+		return dnatPlan{}, err
+	}
+	return buildDNAT(networks, active, entries, forwards, interfaces)
+}
+
+func activeDNATBridges(state hostState, networks config.HostNetworks) (map[string]net.Interface, error) {
 	active := make(map[string]net.Interface)
+	var issues []error
 	for _, host := range networks {
 		ready, err := state.assess(host)
 		if err != nil {
-			return dnatPlan{}, fmt.Errorf("check bridge %q for DNAT: %w", host.Bridge, err)
+			issues = append(issues, fmt.Errorf("check bridge %q for DNAT: %w", host.Bridge, err))
+			continue
 		}
 		if !ready.bridgeUp || !ready.gatewaySet || !ready.forwarding {
 			continue
@@ -170,7 +180,7 @@ func resolveDNAT(ctx context.Context, run commandRunner, networks config.HostNet
 			}
 		}
 	}
-	return buildDNAT(networks, active, entries, forwards, interfaces)
+	return active, errors.Join(issues...)
 }
 
 func physicalInterfaces() ([]dnatInterface, error) {

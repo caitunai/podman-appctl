@@ -3,7 +3,6 @@ package network
 import (
 	"context"
 	"encoding/json/v2"
-	"errors"
 	"fmt"
 	"net/netip"
 	"slices"

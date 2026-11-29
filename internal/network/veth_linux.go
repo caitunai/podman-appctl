@@ -29,17 +29,21 @@ func (commands serviceCommands) host(ctx context.Context, name string, args ...s
 }
 
 func (commands serviceCommands) ipWithNamespace(ctx context.Context, ns *pinnedNetwork, enter bool, args ...string) ([]byte, error) {
-	ip, err := systemProgram("ip")
+	return commands.withNetwork(ctx, ns, enter, "ip", args...)
+}
+
+func (commands serviceCommands) withNetwork(ctx context.Context, ns *pinnedNetwork, enter bool, name string, args ...string) ([]byte, error) {
+	path, err := systemProgram(name)
 	if err != nil {
 		return nil, err
 	}
-	program := ip
+	program := path
 	if enter {
 		program, err = systemProgram("nsenter")
 		if err != nil {
 			return nil, err
 		}
-		args = append([]string{"--net=" + namespaceArgument, "--", ip}, args...)
+		args = append([]string{"--net=" + namespaceArgument, "--", path}, args...)
 	}
 	command := exec.CommandContext(ctx, program, args...)
 	command.Env = []string{"PATH=" + hostCommandPath, "LANG=C"}

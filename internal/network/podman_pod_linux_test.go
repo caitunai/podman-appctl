@@ -15,9 +15,9 @@ const (
 
 func TestInspectPodAndInfra(t *testing.T) {
 	const name = "appnet-pod-probe"
-	const running = testPodID + " " + name + " " + testInfraID + " ipc net uts\n" + testInfraID + " initialized\n" + testMember + " running\n"
+	const running = testPodID + " " + name + " " + testInfraID + " Running ipc net uts\n" + testInfraID + " initialized\n" + testMember + " running\n"
 	pod, err := parseInspectedPod([]byte(running), name)
-	if err != nil || !pod.SharesNet || pod.InfraID != testInfraID || len(pod.Members) != 2 {
+	if err != nil || pod.State != "running" || !pod.SharesNet || pod.InfraID != testInfraID || len(pod.Members) != 2 {
 		t.Fatalf("pod inspection = %+v, %v", pod, err)
 	}
 	if err := pod.requireInactiveMembers(); err == nil || !strings.Contains(err.Error(), "running") {

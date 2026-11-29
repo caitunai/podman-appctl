@@ -49,22 +49,38 @@ func applyNATTable(ctx context.Context, run commandRunner, name string, chains [
 	return applyNFTTable(ctx, run, "ip", name, chains)
 }
 
-func applyNFTTable(ctx context.Context, run commandRunner, family, name string, chains []nftChain) error {
+type nftTable struct {
+	Family string `json:"family"`
+	Name   string `json:"name"`
+	Handle uint64 `json:"handle"`
+}
+
+func nftTables(ctx context.Context, run commandRunner, family string) ([]nftTable, error) {
 	output, err := run(ctx, "nft", "-j", "-a", "list", "tables", family)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var tables struct {
 		Nftables []struct {
-			Table struct {
-				Family string `json:"family"`
-				Name   string `json:"name"`
-				Handle uint64 `json:"handle"`
-			} `json:"table"`
+			Table nftTable `json:"table"`
 		} `json:"nftables"`
 	}
 	if err := json.Unmarshal(output, &tables); err != nil {
-		return fmt.Errorf("decode nftables table inventory: %w", err)
+		return nil, fmt.Errorf("decode nftables table inventory: %w", err)
+	}
+	var result []nftTable
+	for _, entry := range tables.Nftables {
+		if entry.Table.Family == family {
+			result = append(result, entry.Table)
+		}
+	}
+	return result, nil
+}
+
+func applyNFTTable(ctx context.Context, run commandRunner, family, name string, chains []nftChain) error {
+	tables, err := nftTables(ctx, run, family)
+	if err != nil {
+		return err
 	}
 	table := family + " " + name
 	header := "table " + table + " { " + appnetNATComment + " "
@@ -72,8 +88,8 @@ func applyNFTTable(ctx context.Context, run commandRunner, family, name string, 
 
 	list := []string{"-n", "-s", "-y", "list", "table", family, name}
 	var transaction strings.Builder
-	for _, entry := range tables.Nftables {
-		if entry.Table.Family != family || entry.Table.Name != name {
+	for _, entry := range tables {
+		if entry.Name != name {
 			continue
 		}
 		output, err := run(ctx, "nft", list...)
@@ -90,11 +106,11 @@ func applyNFTTable(ctx context.Context, run commandRunner, family, name string, 
 			}
 			return fmt.Errorf("nftables table %s is not managed by Appnet", table)
 		}
-		if entry.Table.Handle == 0 {
+		if entry.Handle == 0 {
 			return fmt.Errorf("nftables table %s did not report a handle", table)
 		}
 		// Deleting by handle protects an unrelated table created after inspection.
-		fmt.Fprintf(&transaction, "delete table %s handle %d; ", family, entry.Table.Handle)
+		fmt.Fprintf(&transaction, "delete table %s handle %d; ", family, entry.Handle)
 		break
 	}
 	if len(chains) == 0 {
@@ -115,7 +131,7 @@ func applyNFTTable(ctx context.Context, run commandRunner, family, name string, 
 	if _, err := run(ctx, "nft", strings.TrimSuffix(transaction.String(), "; ")); err != nil {
 		return err
 	}
-	output, err = run(ctx, "nft", list...)
+	output, err := run(ctx, "nft", list...)
 	if err != nil {
 		return err
 	}

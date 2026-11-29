@@ -227,14 +227,14 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 		return ServiceNetwork{}, err
 	}
 	if confirmed != endpoint {
-		return ServiceNetwork{}, errors.New("Podman target changed while opening the network namespace")
+		return ServiceNetwork{}, errors.New("target changed in Podman while opening the network namespace")
 	}
 	if err := ns.confirm(container.PID); err != nil {
 		return ServiceNetwork{}, err
 	}
 	for name, other := range store.attachments {
 		if name != service && (other.NetNS == ns.id || other.ContainerID == container.ID || endpoint.PodID != "" && other.PodID == endpoint.PodID) {
-			return ServiceNetwork{}, fmt.Errorf("Podman target or its network namespace is already attached by service %q", name)
+			return ServiceNetwork{}, fmt.Errorf("target or its network namespace is already attached by service %q", name)
 		}
 	}
 	current, exists := store.attachments[service]

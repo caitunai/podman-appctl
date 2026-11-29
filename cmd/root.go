@@ -1,6 +1,10 @@
 package cmd
 
-import "github.com/spf13/cobra"
+import (
+	"github.com/spf13/cobra"
+
+	"github.com/caitunai/appnet/internal/network"
+)
 
 func Execute() error {
 	root := &cobra.Command{
@@ -11,7 +15,7 @@ func Execute() error {
 			return command.Help()
 		},
 	}
-	root.AddCommand(newConfigCommand(), newInitCommand(), newInstallCommand(), newCheckCommand(), newAttachCommand(), newDetachCommand(), newDNATCommand(), newRemoveCommand())
+	root.AddCommand(newConfigCommand(), newInitCommand(), newInstallCommand(), newCheckCommand(), newAttachCommand(), newDetachCommand(), newDNATCommand(), newRemoveCommand(), newStatusCommand(network.ReadStatus))
 
 	return root.Execute()
 }

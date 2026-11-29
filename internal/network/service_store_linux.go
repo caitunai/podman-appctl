@@ -31,28 +31,43 @@ type serviceStore struct {
 
 func openServiceStore(registryPath, runtimePath string) (*serviceStore, error) {
 	store := &serviceStore{}
-	if err := store.open(registryPath, runtimePath); err != nil {
+	if err := store.open(registryPath, runtimePath, false); err != nil {
 		store.close()
 		return nil, err
 	}
 	return store, nil
 }
 
-func (store *serviceStore) open(registryPath, runtimePath string) error {
+func openStatusStore(registryPath, runtimePath string) (*serviceStore, error) {
+	store := &serviceStore{}
+	if err := store.open(registryPath, runtimePath, true); err != nil {
+		store.close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func (store *serviceStore) open(registryPath, runtimePath string, readOnly bool) error {
+	openDirectory, lockMode := serviceDirectory, unix.LOCK_EX
+	if readOnly {
+		openDirectory, lockMode = openServiceDirectory, unix.LOCK_SH
+	}
 	var err error
-	store.registryRoot, err = serviceDirectory(registryPath)
-	if err != nil {
+	store.registryRoot, err = openDirectory(registryPath)
+	if err != nil && (!readOnly || !errors.Is(err, os.ErrNotExist)) {
 		return err
 	}
-	store.lock, err = store.registryRoot.Open(".")
-	if err != nil {
-		return fmt.Errorf("open service registry lock: %w", err)
+	if store.registryRoot != nil {
+		store.lock, err = store.registryRoot.Open(".")
+		if err != nil {
+			return fmt.Errorf("open service registry lock: %w", err)
+		}
+		if err := unix.Flock(int(store.lock.Fd()), lockMode); err != nil {
+			return fmt.Errorf("lock service registry: %w", err)
+		}
 	}
-	if err := unix.Flock(int(store.lock.Fd()), unix.LOCK_EX); err != nil {
-		return fmt.Errorf("lock service registry: %w", err)
-	}
-	store.runtimeRoot, err = serviceDirectory(runtimePath)
-	if err != nil {
+	store.runtimeRoot, err = openDirectory(runtimePath)
+	if err != nil && (!readOnly || !errors.Is(err, os.ErrNotExist)) {
 		return err
 	}
 	registry, err := readServiceFile(store.registryRoot, registryFile)
@@ -140,6 +155,10 @@ func serviceDirectory(path string) (*os.Root, error) {
 	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("create service directory %q: %w", path, err)
 	}
+	return openServiceDirectory(path)
+}
+
+func openServiceDirectory(path string) (*os.Root, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, fmt.Errorf("inspect service directory %q: %w", path, err)
@@ -164,6 +183,9 @@ func rootOwned(info os.FileInfo) bool {
 }
 
 func readServiceFile(root *os.Root, name string) ([]byte, error) {
+	if root == nil {
+		return nil, nil
+	}
 	file, err := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil

@@ -152,52 +152,57 @@ func writeResolvedDropIn(root *os.Root, gateways []netip.Addr) (bool, error) {
 }
 
 func resolvedListening(ctx context.Context, gateways []netip.Addr, run commandRunner, retired ...netip.Addr) (bool, error) {
-	output, err := run(ctx, "systemctl", "show", "--property=MainPID", "--value", resolvedUnit)
+	endpoints, err := resolvedSocketProtocols(ctx, run)
 	if err != nil {
 		return false, err
+	}
+	for _, gateway := range retired {
+		if endpoints[net.JoinHostPort(gateway.String(), "53")] != 0 {
+			return false, nil
+		}
+	}
+	for _, gateway := range gateways {
+		if endpoints[net.JoinHostPort(gateway.String(), "53")] != resolvedUDP|resolvedTCP {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+const (
+	resolvedUDP = 1 << iota
+	resolvedTCP
+)
+
+func resolvedSocketProtocols(ctx context.Context, run commandRunner) (map[string]uint8, error) {
+	output, err := run(ctx, "systemctl", "show", "--property=MainPID", "--value", resolvedUnit)
+	if err != nil {
+		return nil, err
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(output)))
 	if err != nil || pid < 0 {
-		return false, fmt.Errorf("unexpected MainPID for %s: %q", resolvedUnit, output)
+		return nil, fmt.Errorf("unexpected MainPID for %s: %q", resolvedUnit, output)
 	}
 	if pid == 0 {
-		return len(gateways) == 0, nil
+		return nil, nil
 	}
 	output, err = run(ctx, "ss", "-H", "-4", "-lntup", "sport = :53")
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	endpoints := make(map[string]uint8, len(gateways))
-	for _, gateway := range gateways {
-		endpoints[net.JoinHostPort(gateway.String(), "53")] = 0
-	}
-	removed := make(map[string]bool, len(retired))
-	for _, gateway := range retired {
-		removed[net.JoinHostPort(gateway.String(), "53")] = true
-	}
+	endpoints := make(map[string]uint8)
 	owner := ",pid=" + strconv.Itoa(pid) + ","
 	for line := range strings.Lines(string(output)) {
 		fields := strings.Fields(line)
 		if len(fields) < 6 || !strings.Contains(line, owner) {
 			continue
 		}
-		if removed[fields[4]] {
-			return false, nil
-		}
-		if _, expected := endpoints[fields[4]]; !expected {
-			continue
-		}
 		switch fields[0] {
 		case "udp":
-			endpoints[fields[4]] |= 1
+			endpoints[fields[4]] |= resolvedUDP
 		case "tcp":
-			endpoints[fields[4]] |= 2
+			endpoints[fields[4]] |= resolvedTCP
 		}
 	}
-	for _, protocols := range endpoints {
-		if protocols != 3 {
-			return false, nil
-		}
-	}
-	return true, nil
+	return endpoints, nil
 }

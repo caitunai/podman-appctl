@@ -46,7 +46,7 @@ func checkBridgeIsolation(ctx context.Context, networks config.HostNetworks, run
 	}
 	header := "table inet " + bridgeIsolationTable + " { " + appnetNATComment + " "
 	if compactNATTable(output) != expectedNFTTable(header, chains) {
-		return errors.New("Appnet bridge isolation differs from the active configuration, run appnet init")
+		return errors.New("bridge isolation differs from the active Appnet configuration, run appnet init")
 	}
 	return nil
 }

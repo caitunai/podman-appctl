@@ -17,7 +17,7 @@ Appnet 面向现有两台 Linux 服务器，网络规划预留第三台。应用
 | 宿主机网络 | 每台主机可使用多座 Appnet bridge。各 bridge 有独立子网，共用宿主机内网出口。首次部署和系统启动时恢复 bridge、网关、转发隔离及 NAT。 | `appnet config add-bridge` 和 `appnet init`，宿主机防火墙负责对外转发放行。 |
 | 服务登记与接网 | 首次部署时登记服务并接网。以后按登记的 UID、容器名或 Pod 名及固定 IP 接入 veth，配置 `lo` 和默认路由。 | `appnet attach` |
 | 容器清理 | 普通停止时清理运行时网络，保留服务登记供重启使用。永久下线时清理对应登记。 | `appnet detach` |
-| 服务状态 | 汇总本机已登记服务的容器和接网状态，支持按部署项目或服务筛选。 | `appnet status` |
+| 服务状态 | 汇总本机 bridge、已登记服务、接网和端口监听状态，支持按部署项目或服务筛选。 | `appnet status` |
 | 跨主机与局域网访问 | 由两端宿主机发布固定内网端口，出站使用各自的宿主机 IPv4 作为 SNAT 地址。地址和域名通过现有配置维护。 | `appnet dnat`、`appnet init`、宿主机防火墙和现有内网 DNS |
 | 开机启动与诊断 | 系统服务先初始化并检查本机网络，用户服务再初始化、接网和启动容器。失败时通过退出码和 journal 定位，系统按配置重试。 | `appnet init`、`appnet check`、systemd 系统服务及 `www` 用户服务 |
 
@@ -56,7 +56,7 @@ go build -o appnet .
 | `appnet dnat remove` | 管理员按协议和宿主机端口撤回 Appnet 映射。 | 已撤回映射，后续启动时不会恢复该映射。 |
 | `appnet remove service <service>` | 管理员永久下线已登记的容器或 Pod。 | 删除 Podman 对象和该服务的 DNAT、域名、veth、接网记录与登记。 |
 | `appnet remove bridge <bridge>` | 管理员永久下线配置文件中登记的 bridge，以及依赖它的全部 Appnet 服务。 | 删除服务和 bridge，更新配置、NAT、隔离与 DNS。 |
-| `appnet status` | 管理员在部署后或排查故障时调用。可按本机项目或服务筛选。 | 只读显示选中服务的容器状态与接网状态。 |
+| `appnet status` | 管理员在部署后或排查故障时调用。可按本机项目或服务筛选。 | 以版本化 JSON 只读显示 bridge、容器和 Pod、接网、NAT、hosts、DNS 和套接字监听状态。 |
 
 接网和清理的唯一位置参数 `<service>` 对应本机服务登记中的唯一标识。Cobra 提供 `--help`，各子命令通过 `RunE` 返回错误。成功退出码为 `0`，参数错误、权限错误及检查或操作失败返回非零退出码。错误信息包含失败环节，涉及容器时标记服务标识，供 systemd 写入 journal。等待超时和重试由 systemd 单元控制。
 
@@ -156,15 +156,29 @@ Appnet 串行校验和更新登记文件，并使用原子替换写入。首次�
 
 ### 项目与服务状态
 
-| 调用方式 | 查询范围 |
+`status` 是 Linux 宿主机上的只读命令，由管理员以 root 身份执行。同一项目分布在多台主机时，在各主机分别查询。
+
+```sh
+sudo appnet status
+sudo appnet status appnet-http-test
+sudo appnet status --project appnet-test >appnet-status.json 2>appnet-status.log
+```
+
+无参数时返回本机登记的所有服务，按项目和服务标识排序。单服务和 `--project` 互斥。这两个筛选只限制 `services` 和 `dnat` 列表，`host` 和 `bridges` 仍报告主机整体状态。Podman 查询以每项登记的 rootless UID 执行。
+
+参数通过命令行校验后，stdout 输出一行 `version: 1` 的 JSON。系统命令、命令结果和诊断写入 stderr。`issues` 中只有失败的组件与资源标识，详细原因在 stderr。
+
+| JSON 字段 | 内容 |
 | --- | --- |
-| `appnet status` | 本机已登记的全部服务，按项目和服务标识排列。 |
-| `appnet status --project <project>` | 指定部署项目在本机已登记的全部服务，包括尚未创建或已经停止的容器。 |
-| `appnet status <service>` | 本机登记中具有该唯一服务标识的一项服务。 |
+| `complete`、`issues` | `complete` 反映查询是否完整。命令读取失败或筛选未匹配时返回非零退出码，同时输出仍可取得的结果，无法确认的状态为 `unknown`。停止、缺失或未接网等已确认状态属于正常查询结果。 |
+| `host` | IPv4 转发、Appnet SNAT/DNAT/隔离表与预期规则是否一致，以及宿主机的 TCP/UDP 监听套接字。 |
+| `bridges` | 每座已配置 bridge 的状态、实际 IPv4 和端口、出口网卡和 SNAT。`dns` 包含容器解析文件是否存在，以及 systemd-resolved 是否在网关监听 TCP/UDP 53。 |
+| `services` | 容器或 Pod 的状态和 ID，Pod 成员的 ID 和状态，登记 IP 和 veth 实际 IP，以及接网、Appnet hosts 记录和已接网目标网络命名空间内的 TCP/UDP 监听。 |
+| `dnat` | 每个已登记映射的协议、宿主机端口、目标 IPv4 和端口、排除的网卡、规则状态、`route_localnet` 和目标监听状态。`installed` 表示对应 Appnet 规则已安装，`target_listener` 独立反映目标 IPv4 端口监听。只有 IPv6 通配套接字时返回 `unknown`。 |
 
-项目筛选与单服务筛选互斥。同一项目部署在多台主机时，在各主机分别查询。每个服务显示项目、服务标识、容器名、容器状态、登记 IP、实际 IP、veth 和接网状态。容器状态与接网状态独立呈现，以便识别容器运行但尚未接网的情况。以登记中的部署用户身份查询本机 rootless Podman，再核对 veth 和当前网络命名空间。
+接网状态以运行时记录为起点，核对 Podman 对象、宿主机与容器的 veth、当前网络命名空间和登记地址。状态可为 `attached`、`detached`、`link_down`、`stale` 或 `unknown`。普通 `detach` 后，服务继续出现在结果中，DNAT 规则按原登记保留。端口监听来自内核套接字列表，DNAT 发布的端口可以没有宿主机监听套接字。 [iproute2 套接字查询](https://github.com/iproute2/iproute2/blob/main/man/man8/ss.8)
 
-已停止或尚未创建的服务属于正常查询结果。指定项目或服务不存在时返回非零退出码。单个服务因权限或查询错误无法确认时，该行标记为未知并报告原因，继续显示其他服务，最终返回非零退出码。
+在试点服务器用已接网的容器和 Pod 验证全量、项目和单服务查询。对照 `podman inspect`、`nft list table ip appnet_dnat` 和 `ss -lntu`。验证目标只绑定容器内 `127.0.0.1` 时，映射可以为 `installed`，`target_listener` 应为 `not_listening`。停止并 `detach` 后再次查询，预期 `attachment.state` 为 `detached`，普通 `detach` 保留 DNAT。对一个不存在的项目查询时，验证退出码非零、stdout 仍能解析为一行 JSON、stderr 有诊断。查询本身不写入 Appnet 配置或网络状态。
 
 ## 网络规划
 

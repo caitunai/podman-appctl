@@ -44,3 +44,11 @@ func RemoveService(context.Context, io.Writer, string) error {
 func RemoveBridge(context.Context, io.Writer, string) (config.Result, error) {
 	return config.Result{}, errors.New("removing Appnet bridges requires Linux")
 }
+
+// ReadStatus reports live Appnet status without changing its configuration.
+func ReadStatus(context.Context, io.Writer, StatusFilter) (StatusReport, error) {
+	report := newStatusReport()
+	report.Complete = false
+	report.Issues = append(report.Issues, StatusIssue{Component: "platform"})
+	return report, errors.New("reading Appnet status requires Linux")
+}

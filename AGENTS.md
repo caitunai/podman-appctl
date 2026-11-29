@@ -19,7 +19,7 @@
 - `remove service` 由管理员按服务登记撤回 DNAT，以登记 UID 删除 Podman 容器或整个 Pod，并清理 hosts、veth 和登记。`remove bridge` 仅接受配置文件中的目标，核对接口和端口归属，级联删除该 bridge 上的 Appnet 服务，更新 SNAT、DNAT、隔离和 systemd-resolved 监听，删除相应的解析文件。先备份，清理成功后发布新配置。默认 bridge 删除后保留 `[host]` 共享设置并记录 `bridge_disabled = true`，支持零 bridge，剩余服务沿用原 bridge。使用登记锁保证操作可串行重试。
 - `attach` 和 `detach` 成功时在 stdout 输出一行版本化的 JSON 网络信息。系统命令、命令执行结果和诊断写入 stderr。
 - `dnat add <service>` 和 `dnat remove` 由 root 管理 IPv4 端口发布，使用独立的 nftables 表及 `/var/lib/appnet/dnat.toml` 持久登记。目标为已登记服务的固定 IPv4。默认接收物理设备网卡的入站连接，可排除指定接口。宿主机本地可通过 `127.0.0.1` 和未排除网卡的 IPv4 访问。仅在安装回环地址防护后，才允许在 Appnet bridge 上路由本机回环连接。登记更新与服务移除共用锁。执行 `detach --remove` 前需手动撤回相关映射。
-- `status` 为本机只读查询。无参数列出本机已登记的全部服务，`--project <project>` 列出该项目的全部本机服务，`status <service>` 查询单项。状态查询保留停止或尚未创建的服务，并分别报告容器状态和接网状态。
+- `status` 由管理员在 Linux 宿主机上执行，只读查询。无参数列出全部登记服务。`--project <project>` 和 `status <service>` 仅筛选服务及对应 DNAT，主机和 bridge 状态始终完整查询。报告 bridge、容器和 Pod、接网、SNAT、DNAT、hosts、解析文件及宿主机和服务的实际端口监听。stdout 输出一行版本化 JSON，系统命令和诊断写入 stderr。查询部分失败仍输出可用结果并返回非零退出码。保留已停止或尚未创建的服务，区分状态异常与查询失败。
 - 把特权操作限定在授权的服务和资源内。核对实际调用方 UID、容器身份及当前 netns，操作经过验证的 netns 句柄。日常接网和清理只接受已授权的服务标识。登记参数和 `--remove` 仅供管理员入口使用。
 
 ## 命令执行与测试

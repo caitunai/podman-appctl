@@ -12,6 +12,7 @@ import (
 type inspectedPod struct {
 	ID        string
 	Name      string
+	State     string
 	InfraID   string
 	SharesNet bool
 	Members   []podMember
@@ -23,7 +24,7 @@ type podMember struct {
 }
 
 func (client podmanClient) inspectPod(ctx context.Context, selector string) (inspectedPod, error) {
-	const format = `{{.ID}} {{.Name}} {{if .InfraContainerID}}{{.InfraContainerID}}{{else}}-{{end}}{{range .SharedNamespaces}} {{.}}{{end}}{{range .Containers}}{{printf "\n%s %s" .ID .State}}{{end}}`
+	const format = `{{.ID}} {{.Name}} {{if .InfraContainerID}}{{.InfraContainerID}}{{else}}-{{end}} {{.State}}{{range .SharedNamespaces}} {{.}}{{end}}{{range .Containers}}{{printf "\n%s %s" .ID .State}}{{end}}`
 	data, err := client.run(ctx, "pod", "inspect", "--format", format, "--", selector)
 	if err != nil {
 		return inspectedPod{}, err
@@ -34,10 +35,10 @@ func (client podmanClient) inspectPod(ctx context.Context, selector string) (ins
 func parseInspectedPod(data []byte, selector string) (inspectedPod, error) {
 	header, members, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
 	fields := strings.Fields(header)
-	if len(fields) < 3 || !containerID.MatchString(fields[0]) || (fields[0] != selector && fields[1] != selector) {
+	if len(fields) < 4 || !containerID.MatchString(fields[0]) || (fields[0] != selector && fields[1] != selector) {
 		return inspectedPod{}, fmt.Errorf("invalid Podman inspection result for pod %q", selector)
 	}
-	pod := inspectedPod{ID: fields[0], Name: fields[1], SharesNet: slices.Contains(fields[3:], "net")}
+	pod := inspectedPod{ID: fields[0], Name: fields[1], State: strings.ToLower(fields[3]), SharesNet: slices.Contains(fields[4:], "net")}
 	if fields[2] != "-" {
 		if !containerID.MatchString(fields[2]) || fields[2] == pod.ID {
 			return inspectedPod{}, fmt.Errorf("invalid Podman infra container ID for pod %q", selector)
