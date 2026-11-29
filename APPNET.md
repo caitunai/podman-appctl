@@ -47,6 +47,7 @@ go build -o appnet .
 | `appnet config` | 管理员以 root 身份在首次安装或更新 Appnet 后调用。 | 按指定模式写入当前版本的 TOML 模板并显示生成路径。已有配置需要备份时，同时显示备份路径。 |
 | `appnet config validate [file]` | 管理员在修改配置或升级前调用。以当前调用者权限读取文件，省略 `file` 时检查 `/etc/appnet/config.toml`。 | TOML 可解析，配置版本受支持，宿主机字段和地址符合约定。只读校验文件，适用于宿主机网络尚未初始化时。 |
 | `appnet init` | 管理员以 root 身份首次执行，开机时由 systemd 系统服务再次调用。读取本机配置，创建并启用 bridge、设置网关地址及前缀、启用 IPv4 转发，最后检查宿主机网络。 | 本机网络具备容器接网条件。重复执行沿用已符合配置的资源，遇到网段冲突或不归 Appnet 管理的同名接口时报告错误。 |
+| `appnet install service` | 管理员以 root 身份安装宿主机初始化服务时调用。 | 创建 `/etc/systemd/system/appnet.service` 并打印手动操作步骤。已有 unit 时停止并保留原文件。 |
 | `appnet check` | 系统服务或管理员调用。只读检查宿主机配置、内网网卡、bridge、网关和 IPv4 转发。 | 宿主机网络条件已具备。防火墙和真实业务连通性由验收测试确认。 |
 | `appnet attach <service>` | 在 `podman init` 成功后、应用启动前调用。首次部署由管理员提供登记参数，日常启动由 `www` 通过受限入口按服务标识接网。 | 当前容器的 veth、固定 IP 和默认路由已就绪。首次调用同时保存服务登记。重复或中途失败时保护既有登记和资源。 |
 | `appnet detach <service>` | `www` 通过受限入口，在应用停止或启动中断后调用。管理员永久下线服务时使用 `--remove`。 | 已停用且归属明确的网络资源已清理。`--remove` 在清理成功后删除服务登记。 |
@@ -139,9 +140,15 @@ MySQL、持久化 Redis 的地址固定到实际承载数据的实例。使用�
 
 ### 宿主机网络
 
-`appnet init` 根据 root 管理的持久配置建立 `br-app`。变更前校验内网网卡、网段冲突和现有接口归属，然后配置 bridge 和网关并确保 IPv4 转发已启用。命令复用 `appnet check` 的检查逻辑确认结果。重复执行时保留状态正确的已有资源，已部署的 bridge 若与配置冲突，由管理员安排迁移。参考 [Linux bridge 接口配置](https://man7.org/linux/man-pages/man8/ip-link.8.html) 和 [IPv4 转发设置](https://docs.kernel.org/networking/ip-sysctl.html)。
+`appnet init` 根据 `/etc/appnet/config.toml` 建立配置指定的 bridge。变更前确认内网网卡已启用并拥有配置指定的 IPv4 地址，同时检查本机接口地址和 IPv4 路由是否与容器子网重叠。创建 bridge 时将接口组设为 Appnet 保留的 `1095782478`，后续据此识别自己创建的 bridge。遇到同名的外部接口或配置冲突时停止，由管理员处理。参考 [Linux bridge 接口配置](https://man7.org/linux/man-pages/man8/ip-link.8.html)。
 
-管理员安装并启用 `appnet-host.service`。系统启动时，待现有网络和防火墙服务成功加载配置后，由该单元执行 `appnet init`。单元使用 `Type=oneshot` 和 `RemainAfterExit=yes` 表示初始化成功，对临时失败按配置间隔重试。就绪只依赖本机，另一台主机或数据库暂时离线时，本机容器仍能启动。参考 [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)。
+初始化只补齐缺少的 bridge、网关、接口启用状态和 IPv4 转发，并在变更后重新查询确认结果。已完成的步骤可在中断后继续复用。稳定状态下重复执行只读取状态。调用 `ip` 和 `sysctl` 时会将命令参数、子进程的标准输出和标准错误以及退出状态写到 Appnet 的标准错误，systemd 会收集到 journal。
+
+验收时先记录目标主机的转发状态，以普通用户运行 `go test ./...`，再由管理员在试点主机运行 `sudo appnet init`。成功时应出现 `Host network is ready`，并能查到配置指定的网关、对应的直连路由和 `net.ipv4.ip_forward=1`。再次运行应只有查询命令。若需回滚试点，先停止使用该 bridge 的容器和自动初始化单元，只删除本次试点创建的 bridge，再根据先前记录及其他业务依赖恢复转发设置。修改 `net.ipv4.ip_forward` 会重置部分 IPv4 内核参数，恢复时同时核对宿主机现有的 sysctl 配置。参考 [IPv4 转发设置](https://docs.kernel.org/networking/ip-sysctl.html)。
+
+管理员运行 `sudo appnet install service`，创建权限为 `0644` 的 `/etc/systemd/system/appnet.service`。生成的 unit 默认运行 `/usr/local/bin/appnet init`。如果二进制文件安装在其他由 root 管理的位置，先修改 unit 的 `ExecStart`，再按命令打印的步骤校验配置、重新加载 unit、启用并启动服务、查看状态和日志。`systemctl` 和 `journalctl` 均由管理员手动执行。需要撤回开机启动时，运行 `sudo systemctl disable --now appnet.service`。
+
+系统启动时，unit 在 `network-online.target` 之后执行 `appnet init`。如果 Appnet 依赖 `nftables.service` 加载防火墙规则，启用前在 `[Unit]` 中加入 `Requires=nftables.service` 和 `After=nftables.service`。unit 使用 `Type=oneshot` 和 `RemainAfterExit=yes` 表示初始化成功，失败时按间隔重试。就绪只依赖本机，另一台主机或数据库暂时离线时，本机容器仍能启动。参考 [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)。
 
 SNAT、DNAT 和放行规则由现有防火墙统一加载和持久化。验收包括防火墙重载后的实际转发，以及 SSH 等宿主机服务仍可访问。
 
@@ -149,7 +156,7 @@ SNAT、DNAT 和放行规则由现有防火墙统一加载和持久化。验收�
 
 对试点服务启用 `www` 的 systemd linger，由独立的 systemd 用户服务管理容器启动、停止和重试。启动流程如下。
 
-1. 显式等待系统服务 `appnet-host.service` 就绪，设置超时。`After=` 的排序作用域限于同一个 systemd 管理器，用户服务需要通过系统服务状态检查等待宿主机网络。
+1. 显式等待系统服务 `appnet.service` 就绪，设置超时。`After=` 的排序作用域限于同一个 systemd 管理器，用户服务需要通过系统服务状态检查等待宿主机网络。
 2. 以 `www` 身份使用 Podman，按需创建 `--network=none` 的容器，再用 `podman init` 完成初始化，取得本次启动所用的 netns。
 3. 通过管理员设置的受限特权入口调用 `appnet attach <service>`，将 veth 的宿主机一端接入 `br-app`，在容器 netns 中启用 `lo` 和 veth，配置固定 IPv4 地址和默认路由。按本次启动的 netns 检查或建立连接。
 4. 接网成功后再启动应用，由 systemd 监督容器生命周期。等待或接网失败时，本次启动失败并写入 journal。为用户服务设置重试间隔和启动速率限制，使开机阶段的暂时失败可以恢复。

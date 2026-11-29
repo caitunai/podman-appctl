@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/caitunai/appnet/internal/atomicfile"
 )
 
 // DefaultPath is the active host configuration path.
@@ -121,7 +123,7 @@ func generate(path string, mode Mode, defaults hostSettings) (Result, error) {
 	if mode == Preview {
 		name, err = publishTimestamped(root, "config.new."+stamp, ".toml", contents)
 	} else {
-		err = publish(root, name, contents, mode == Overwrite)
+		err = atomicfile.Write(root, name, contents, 0o600, mode == Overwrite)
 	}
 	if err != nil {
 		return result, fmt.Errorf("write template %q: %w", filepath.Join(directory, name), err)
@@ -162,35 +164,10 @@ func protected(info os.FileInfo) bool {
 
 func publishTimestamped(root *os.Root, prefix, extension string, contents []byte) (string, error) {
 	name := prefix + extension
-	err := publish(root, name, contents, false)
+	err := atomicfile.Write(root, name, contents, 0o600, false)
 	if errors.Is(err, os.ErrExist) {
 		name = prefix + "." + rand.Text()[:8] + extension
-		err = publish(root, name, contents, false)
+		err = atomicfile.Write(root, name, contents, 0o600, false)
 	}
 	return name, err
-}
-
-func publish(root *os.Root, name string, contents []byte, replace bool) error {
-	staged := ".appnet-config-" + rand.Text()
-	file, err := root.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = root.Remove(staged) }()
-
-	err = file.Chmod(0o600)
-	if err == nil {
-		_, err = file.Write(contents)
-	}
-	if err == nil {
-		err = file.Sync()
-	}
-	if err := errors.Join(err, file.Close()); err != nil {
-		return err
-	}
-	if replace {
-		return root.Rename(staged, name)
-	}
-	// Linking publishes the complete file only if the destination is absent.
-	return root.Link(staged, name)
 }

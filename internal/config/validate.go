@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/viper"
@@ -26,39 +27,74 @@ type hostSettings struct {
 	LANAddress   string `mapstructure:"lan_address"`
 }
 
+// HostNetwork contains the validated settings used by host network operations.
+type HostNetwork struct {
+	Bridge       string
+	Subnet       netip.Prefix
+	Gateway      netip.Prefix
+	LANInterface string
+	LANAddress   netip.Addr
+}
+
+// LoadHost reads the active configuration from the protected configuration directory.
+func LoadHost() (HostNetwork, error) {
+	dir := filepath.Dir(DefaultPath)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return HostNetwork{}, fmt.Errorf("inspect host configuration directory %q: %w", dir, err)
+	}
+	if !info.IsDir() || !protected(info) {
+		return HostNetwork{}, fmt.Errorf("host configuration directory %q must be owned by the invoking user and writable only by its owner", dir)
+	}
+	return loadHost(DefaultPath, true)
+}
+
 // Validate checks a host TOML file without reading or changing host network state.
 func Validate(path string) error {
+	_, err := loadHost(path, false)
+	return err
+}
+
+func loadHost(path string, active bool) (HostNetwork, error) {
 	// Nonblocking open lets us reject named pipes without waiting for a writer.
-	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	flags := os.O_RDONLY | unix.O_NONBLOCK
+	if active {
+		flags |= unix.O_NOFOLLOW
+	}
+	file, err := os.OpenFile(path, flags, 0)
 	if err != nil {
-		return fmt.Errorf("open host configuration %q: %w", path, err)
+		return HostNetwork{}, fmt.Errorf("open host configuration %q: %w", path, err)
 	}
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
-		return fmt.Errorf("inspect host configuration %q: %w", path, err)
+		return HostNetwork{}, fmt.Errorf("inspect host configuration %q: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("host configuration %q must be a regular file", path)
+		return HostNetwork{}, fmt.Errorf("host configuration %q must be a regular file", path)
+	}
+	if active && !protected(info) {
+		return HostNetwork{}, fmt.Errorf("host configuration %q must be owned by the invoking user and writable only by its owner", path)
 	}
 
 	loader := viper.NewWithOptions(viper.WithDecoderRegistry(hostTOMLRegistry{viper.NewCodecRegistry()}))
 	loader.SetConfigType("toml")
 	if err := loader.ReadConfig(file); err != nil {
-		return fmt.Errorf("read TOML configuration %q: %w", path, err)
+		return HostNetwork{}, fmt.Errorf("read TOML configuration %q: %w", path, err)
 	}
 
 	var config hostConfig
 	if err := loader.UnmarshalExact(&config); err != nil {
-		return fmt.Errorf("decode host configuration %q: %w", path, err)
+		return HostNetwork{}, fmt.Errorf("decode host configuration %q: %w", path, err)
 	}
 	if config.Version != schemaVersion {
-		return fmt.Errorf("configuration %q has unsupported version %d (supported version: %d)", path, config.Version, schemaVersion)
+		return HostNetwork{}, fmt.Errorf("configuration %q has unsupported version %d (supported version: %d)", path, config.Version, schemaVersion)
 	}
-	if err := config.Host.validate(); err != nil {
-		return fmt.Errorf("validate host configuration %q: %w", path, err)
+	host, err := config.Host.network()
+	if err != nil {
+		return HostNetwork{}, fmt.Errorf("validate host configuration %q: %w", path, err)
 	}
-	return nil
+	return host, nil
 }
 
 type hostTOMLRegistry struct {
@@ -106,13 +142,16 @@ func (d hostTOMLDecoder) Decode(data []byte, values map[string]any) error {
 	return nil
 }
 
-func (h hostSettings) validate() error {
+func (h hostSettings) network() (HostNetwork, error) {
 	issues := []error{
 		validateInterface("host.bridge", h.Bridge),
 		validateInterface("host.lan_interface", h.LANInterface),
 	}
 	if h.Bridge != "" && h.Bridge == h.LANInterface {
 		issues = append(issues, errors.New("host.bridge and host.lan_interface must differ"))
+	}
+	if strings.Contains(h.Bridge, "%") {
+		issues = append(issues, errors.New("host.bridge must be a fixed name without '%'"))
 	}
 
 	subnet, err := netip.ParsePrefix(h.Subnet)
@@ -144,7 +183,16 @@ func (h hostSettings) validate() error {
 		issues = append(issues, errors.New("host.lan_address must be outside host.subnet"))
 	}
 
-	return errors.Join(issues...)
+	if err := errors.Join(issues...); err != nil {
+		return HostNetwork{}, err
+	}
+	return HostNetwork{
+		Bridge:       h.Bridge,
+		Subnet:       subnet,
+		Gateway:      netip.PrefixFrom(gateway, subnet.Bits()),
+		LANInterface: h.LANInterface,
+		LANAddress:   lan,
+	}, nil
 }
 
 func validateInterface(field, name string) error {

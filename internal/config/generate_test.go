@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/caitunai/appnet/internal/atomicfile"
 )
 
 func TestGeneratePreservesAndBacksUpActiveConfiguration(t *testing.T) {
@@ -123,8 +125,8 @@ func TestPublishDoesNotReplaceExistingBackup(t *testing.T) {
 	if err := root.WriteFile(name, []byte(validHostTOML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := publish(root, name, defaultTemplate, false); !errors.Is(err, os.ErrExist) {
-		t.Fatalf("publish returned %v, want file already exists", err)
+	if err := atomicfile.Write(root, name, defaultTemplate, 0o600, false); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("atomic write returned %v, want file already exists", err)
 	}
 	assertConfigFile(t, filepath.Join(root.Name(), name), validHostTOML)
 }

@@ -29,6 +29,7 @@ func TestValidateHostFile(t *testing.T) {
 		{"old service table", validHostTOML + "[services]\n", `unknown field "services"`},
 		{"unknown host field", validHostTOML + `old_setting = "value"`, "old_setting"},
 		{"non-string interface", strings.Replace(validHostTOML, `"ens18"`, "18", 1), "host.lan_interface must be a string"},
+		{"bridge name template", strings.Replace(validHostTOML, `"br-app"`, `"br-%d"`, 1), "host.bridge must be a fixed name"},
 		{"gateway is broadcast", strings.Replace(validHostTOML, `"10.201.1.1"`, `"10.201.1.255"`, 1), "usable address inside host.subnet"},
 		{"LAN address overlaps", strings.Replace(validHostTOML, `"172.17.37.116"`, `"10.201.1.20"`, 1), "host.lan_address must be outside host.subnet"},
 	}
@@ -51,6 +52,24 @@ func TestValidateHostFile(t *testing.T) {
 				t.Fatalf("Validate returned %v, want an error containing %q", err, test.want)
 			}
 		})
+	}
+}
+
+func TestActiveConfigurationRejectsSymlink(t *testing.T) {
+	directory := t.TempDir()
+	candidate := filepath.Join(directory, "candidate.toml")
+	if err := os.WriteFile(candidate, []byte(validHostTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(directory, "config.toml")
+	if err := os.Symlink(candidate, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(path); err != nil {
+		t.Fatalf("read-only validation failed: %v", err)
+	}
+	if _, err := loadHost(path, true); err == nil {
+		t.Fatal("active loader accepted a symbolic link")
 	}
 }
 
