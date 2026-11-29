@@ -23,7 +23,6 @@ func TestValidateHostFile(t *testing.T) {
 		want     string
 	}{
 		{"valid backup", validHostTOML, ""},
-		{"template needs host values", string(defaultTemplate), "host.lan_interface is required"},
 		{"malformed TOML", validHostTOML + "[", "read TOML"},
 		{"unsupported version", strings.Replace(validHostTOML, "version = 1", "version = 2", 1), "unsupported version 2"},
 		{"wrong version type", strings.Replace(validHostTOML, "version = 1", `version = "1"`, 1), "version is required and must be an integer"},
@@ -52,5 +51,18 @@ func TestValidateHostFile(t *testing.T) {
 				t.Fatalf("Validate returned %v, want an error containing %q", err, test.want)
 			}
 		})
+	}
+}
+
+func TestValidateListsMissingTemplateFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, defaultTemplate, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := Validate(path)
+	for _, field := range []string{"subnet", "gateway", "lan_interface", "lan_address"} {
+		if err == nil || !strings.Contains(err.Error(), "host."+field+" is required") {
+			t.Errorf("Validate returned %v, want a required-field error for host.%s", err, field)
+		}
 	}
 }

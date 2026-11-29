@@ -40,21 +40,6 @@ func newConfigCommand() *cobra.Command {
 	command.Flags().BoolVar(&preview, "new", false, "Generate a separate template, backing up the active configuration if it exists")
 	command.Flags().BoolVar(&overwrite, "overwrite", false, "Back up and replace the active configuration with the default template")
 	command.MarkFlagsMutuallyExclusive("new", "overwrite")
-	command.AddCommand(&cobra.Command{
-		Use:   "validate [file]",
-		Short: "Validate a host configuration file",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(command *cobra.Command, args []string) error {
-			path := config.DefaultPath
-			if len(args) == 1 {
-				path = args[0]
-			}
-			if err := config.Validate(path); err != nil {
-				return err
-			}
-			command.Println("Configuration is valid at", path)
-			return nil
-		},
-	})
+	command.AddCommand(newConfigValidateCommand())
 	return command
 }

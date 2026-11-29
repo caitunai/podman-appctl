@@ -117,12 +117,17 @@ func (h hostSettings) validate() error {
 
 	subnet, err := netip.ParsePrefix(h.Subnet)
 	validSubnet := err == nil && subnet.Addr().Is4() && subnet.Bits() <= 30 && subnet == subnet.Masked()
-	if !validSubnet {
+	switch {
+	case h.Subnet == "":
+		issues = append(issues, errors.New("host.subnet is required"))
+	case !validSubnet:
 		issues = append(issues, errors.New("host.subnet must be an IPv4 network prefix with room for a gateway and a container"))
 	}
 
 	gateway, err := netip.ParseAddr(h.Gateway)
 	switch {
+	case h.Gateway == "":
+		issues = append(issues, errors.New("host.gateway is required"))
 	case err != nil || !gateway.Is4() || !gateway.IsGlobalUnicast():
 		issues = append(issues, errors.New("host.gateway must be a unicast IPv4 address"))
 	case validSubnet && (!subnet.Contains(gateway) || gateway == subnet.Addr() || !subnet.Contains(gateway.Next())):
@@ -131,6 +136,8 @@ func (h hostSettings) validate() error {
 
 	lan, err := netip.ParseAddr(h.LANAddress)
 	switch {
+	case h.LANAddress == "":
+		issues = append(issues, errors.New("host.lan_address is required"))
 	case err != nil || !lan.Is4() || !lan.IsGlobalUnicast():
 		issues = append(issues, errors.New("host.lan_address must be a unicast IPv4 address without a prefix"))
 	case validSubnet && subnet.Contains(lan):
