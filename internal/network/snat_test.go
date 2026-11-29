@@ -51,6 +51,7 @@ func TestInitializeSNAT(t *testing.T) {
 	}
 	t.Run("uses each bridge LAN settings in the same table", func(t *testing.T) {
 		secondary := testHostNetwork()
+		secondary.Primary = false
 		secondary.Bridge = "br-backend"
 		secondary.Subnet = netip.MustParsePrefix("10.201.56.0/24")
 		secondary.LANInterface = "eth1"

@@ -132,6 +132,7 @@ func TestWithdrawFinalDNATRule(t *testing.T) {
 func TestDNATUsesEachServicesRegisteredBridge(t *testing.T) {
 	primary := testHostNetwork()
 	backend := primary
+	backend.Primary = false
 	backend.Bridge = "br-backend"
 	backend.Subnet = netip.MustParsePrefix("10.201.2.0/24")
 	backend.Gateway = netip.MustParsePrefix("10.201.2.1/24")

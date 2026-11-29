@@ -42,18 +42,20 @@ type bridgeSettings struct {
 }
 
 type hostSettings struct {
-	Bridge       string `mapstructure:"bridge"`
-	BridgeGroup  int64  `mapstructure:"bridge_group"`
-	VethGroup    int64  `mapstructure:"veth_group"`
-	VethPrefix   string `mapstructure:"veth_prefix"`
-	Subnet       string `mapstructure:"subnet"`
-	Gateway      string `mapstructure:"gateway"`
-	LANInterface string `mapstructure:"lan_interface"`
-	LANAddress   string `mapstructure:"lan_address"`
+	BridgeDisabled bool   `mapstructure:"bridge_disabled"`
+	Bridge         string `mapstructure:"bridge"`
+	BridgeGroup    int64  `mapstructure:"bridge_group"`
+	VethGroup      int64  `mapstructure:"veth_group"`
+	VethPrefix     string `mapstructure:"veth_prefix"`
+	Subnet         string `mapstructure:"subnet"`
+	Gateway        string `mapstructure:"gateway"`
+	LANInterface   string `mapstructure:"lan_interface"`
+	LANAddress     string `mapstructure:"lan_address"`
 }
 
 // HostNetwork contains the validated settings used by host network operations.
 type HostNetwork struct {
+	Primary      bool
 	Bridge       string
 	BridgeGroup  uint32
 	VethGroup    uint32
@@ -64,15 +66,18 @@ type HostNetwork struct {
 	LANAddress   netip.Addr
 }
 
-// HostNetworks contains the default bridge followed by any additional bridges.
+// HostNetworks contains the configured bridges, with the default first if present.
 type HostNetworks []HostNetwork
 
 // Bridge returns the named bridge. An empty name selects the default bridge.
 func (networks HostNetworks) Bridge(name string) (HostNetwork, error) {
 	for _, network := range networks {
-		if name == "" || network.Bridge == name {
+		if name == "" && network.Primary || name != "" && network.Bridge == name {
 			return network, nil
 		}
+	}
+	if name == "" {
+		return HostNetwork{}, errors.New("no default Appnet bridge is configured, specify --bridge")
 	}
 	return HostNetwork{}, fmt.Errorf("Appnet bridge %q is not configured", name)
 }
@@ -196,6 +201,10 @@ func (d hostTOMLDecoder) Decode(data []byte, values map[string]any) error {
 			return fmt.Errorf("unknown field host.%s", key)
 		}
 		switch key {
+		case "bridge_disabled":
+			if _, ok := value.(bool); !ok {
+				return errors.New("host.bridge_disabled must be a boolean")
+			}
 		case "bridge_group", "veth_group":
 			if _, ok := value.(int64); !ok {
 				return fmt.Errorf("host.%s must be an integer", key)
@@ -243,11 +252,22 @@ func (d hostTOMLDecoder) Decode(data []byte, values map[string]any) error {
 }
 
 func (settings hostConfig) networks() (HostNetworks, error) {
-	primary, err := settings.Host.network()
-	if err != nil {
-		return nil, err
+	var networks HostNetworks
+	if settings.Host.BridgeDisabled {
+		if settings.Host.Bridge != "" || settings.Host.Subnet != "" || settings.Host.Gateway != "" {
+			return nil, errors.New("host.bridge, host.subnet and host.gateway must be omitted when the default bridge is disabled")
+		}
+		if _, err := settings.Host.uplink(); err != nil {
+			return nil, err
+		}
+	} else {
+		primary, err := settings.Host.network()
+		if err != nil {
+			return nil, err
+		}
+		primary.Primary = true
+		networks = append(networks, primary)
 	}
-	networks := HostNetworks{primary}
 	for _, bridge := range settings.Bridges {
 		extra := settings.Host
 		extra.Bridge, extra.Subnet, extra.Gateway = bridge.Bridge, bridge.Subnet, bridge.Gateway
@@ -290,9 +310,10 @@ func (settings hostConfig) networks() (HostNetworks, error) {
 }
 
 func (h hostSettings) network() (HostNetwork, error) {
+	lan, lanErr := h.uplink()
 	issues := []error{
 		validateInterface("host.bridge", h.Bridge),
-		validateInterface("host.lan_interface", h.LANInterface),
+		lanErr,
 	}
 	if h.Bridge != "" && h.Bridge == h.LANInterface {
 		issues = append(issues, errors.New("host.bridge and host.lan_interface must differ"))
@@ -300,16 +321,6 @@ func (h hostSettings) network() (HostNetwork, error) {
 	if strings.Contains(h.Bridge, "%") {
 		issues = append(issues, errors.New("host.bridge must be a fixed name without '%'"))
 	}
-	if h.BridgeGroup <= 0 || h.BridgeGroup > math.MaxInt32 {
-		issues = append(issues, errors.New("host.bridge_group must be between 1 and 2147483647"))
-	}
-	if h.VethGroup <= 0 || h.VethGroup > math.MaxInt32 {
-		issues = append(issues, errors.New("host.veth_group must be between 1 and 2147483647"))
-	}
-	if !vethPrefixPattern.MatchString(h.VethPrefix) {
-		issues = append(issues, errors.New("host.veth_prefix must contain one to three ASCII letters or digits and start with a letter"))
-	}
-
 	subnet, err := netip.ParsePrefix(h.Subnet)
 	validSubnet := err == nil && subnet.Addr().Is4() && subnet.Bits() <= 30 && subnet == subnet.Masked()
 	switch {
@@ -329,13 +340,7 @@ func (h hostSettings) network() (HostNetwork, error) {
 		issues = append(issues, errors.New("host.gateway must be a usable address inside host.subnet"))
 	}
 
-	lan, err := netip.ParseAddr(h.LANAddress)
-	switch {
-	case h.LANAddress == "":
-		issues = append(issues, errors.New("host.lan_address is required"))
-	case err != nil || !lan.Is4() || !lan.IsGlobalUnicast():
-		issues = append(issues, errors.New("host.lan_address must be a unicast IPv4 address without a prefix"))
-	case validSubnet && subnet.Contains(lan):
+	if validSubnet && subnet.Contains(lan) {
 		issues = append(issues, errors.New("host.lan_address must be outside host.subnet"))
 	}
 
@@ -352,6 +357,26 @@ func (h hostSettings) network() (HostNetwork, error) {
 		LANInterface: h.LANInterface,
 		LANAddress:   lan,
 	}, nil
+}
+
+func (h hostSettings) uplink() (netip.Addr, error) {
+	issues := []error{validateInterface("host.lan_interface", h.LANInterface)}
+	if h.BridgeGroup <= 0 || h.BridgeGroup > math.MaxInt32 {
+		issues = append(issues, errors.New("host.bridge_group must be between 1 and 2147483647"))
+	}
+	if h.VethGroup <= 0 || h.VethGroup > math.MaxInt32 {
+		issues = append(issues, errors.New("host.veth_group must be between 1 and 2147483647"))
+	}
+	if !vethPrefixPattern.MatchString(h.VethPrefix) {
+		issues = append(issues, errors.New("host.veth_prefix must contain one to three ASCII letters or digits and start with a letter"))
+	}
+	lan, err := netip.ParseAddr(h.LANAddress)
+	if h.LANAddress == "" {
+		issues = append(issues, errors.New("host.lan_address is required"))
+	} else if err != nil || !lan.Is4() || !lan.IsGlobalUnicast() {
+		issues = append(issues, errors.New("host.lan_address must be a unicast IPv4 address without a prefix"))
+	}
+	return lan, errors.Join(issues...)
 }
 
 func validateInterface(field, name string) error {

@@ -9,6 +9,9 @@ import (
 )
 
 func initializeSNAT(ctx context.Context, networks config.HostNetworks, run commandRunner) error {
+	if len(networks) == 0 {
+		return applyNATTable(ctx, run, "appnet_snat", nil)
+	}
 	chain := nftChain{name: "postrouting", kind: "nat", hook: "postrouting", priority: 101}
 	for _, host := range networks {
 		lan := net.Interface{Name: host.LANInterface}

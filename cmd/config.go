@@ -39,7 +39,7 @@ func newConfigCommand() *cobra.Command {
 			}
 			if result.ResolverWritten {
 				command.Println("Container resolver configuration written to", result.ResolverPath)
-			} else {
+			} else if result.ResolverPath != "" {
 				command.Println("Existing container resolver configuration kept at", result.ResolverPath)
 			}
 			if result.ResolverNeedsNameserver {

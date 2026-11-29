@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"os"
 
 	"github.com/caitunai/appnet/internal/config"
@@ -62,15 +61,14 @@ func Initialize(ctx context.Context, log io.Writer, bridge string) error {
 	if err := store.pruneServiceHosts(); err != nil {
 		return fmt.Errorf("prune stale Appnet records in /etc/hosts: %w", err)
 	}
+	if len(networks) == 0 {
+		return nil
+	}
 	usesStub, err := usesResolvedStub("/etc/resolv.conf", "/run/systemd/resolve/stub-resolv.conf")
 	if err != nil || !usesStub {
 		return err
 	}
-	gateways := make([]netip.Addr, 0, len(networks))
-	for _, host := range networks {
-		gateways = append(gateways, host.Gateway.Addr())
-	}
-	if err := initializeResolvedDNS(ctx, gateways, "/etc/systemd/resolved.conf.d", run); err != nil {
+	if err := initializeResolvedDNS(ctx, bridgeGateways(networks), resolvedDirectory, run); err != nil {
 		return fmt.Errorf("configure systemd-resolved DNS: %w", err)
 	}
 	return nil

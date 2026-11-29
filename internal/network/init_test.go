@@ -41,6 +41,7 @@ func expectInspection(links, routes, forwarding string) []expectedCommand {
 
 func testHostNetwork() config.HostNetwork {
 	return config.HostNetwork{
+		Primary:      true,
 		Bridge:       "br-app",
 		BridgeGroup:  config.DefaultBridgeGroup,
 		Subnet:       netip.MustParsePrefix("10.201.1.0/24"),

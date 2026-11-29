@@ -107,6 +107,9 @@ func generate(path string, mode Mode, defaults hostSettings) (result Result, res
 		settings, err := decodeHostConfig(bytes.NewReader(original), path)
 		gateway = ""
 		if err == nil {
+			if settings.Host.BridgeDisabled {
+				return result, fmt.Errorf("configuration %q already exists with no default bridge (use config add-bridge)", path)
+			}
 			gateway = settings.Host.Gateway
 		}
 	}
@@ -119,7 +122,7 @@ func generate(path string, mode Mode, defaults hostSettings) (result Result, res
 			}
 			if previous, err := decodeHostConfig(bytes.NewReader(original), path); err == nil {
 				bridges = previous.Bridges
-				if len(bridges) != 0 {
+				if len(bridges) != 0 || previous.Host.BridgeDisabled {
 					defaults, gateway = previous.Host, previous.Host.Gateway
 				}
 			}
@@ -149,6 +152,13 @@ func generate(path string, mode Mode, defaults hostSettings) (result Result, res
 			result.ResolverNeedsNameserver = needsNameserver
 		}
 		return result, err
+	}
+	if defaults.BridgeDisabled {
+		if err := atomicfile.Write(root, name, contents, 0o600, true); err != nil {
+			return result, fmt.Errorf("write template %q: %w", path, err)
+		}
+		result.Path, result.MissingFields = path, missing
+		return result, nil
 	}
 
 	// Rootless Podman must be able to traverse the directory to open resolv.conf.
@@ -337,6 +347,15 @@ func renderTemplate(defaults hostSettings) ([]byte, []string) {
 	var missing []string
 	for line := range strings.Lines(string(defaultTemplate)) {
 		setting, _, _ := strings.Cut(line, " = ")
+		if defaults.BridgeDisabled {
+			switch setting {
+			case "bridge":
+				rendered.WriteString("bridge_disabled = true\n")
+				continue
+			case "subnet", "gateway":
+				continue
+			}
+		}
 		if value, ok := overrides[setting]; ok {
 			rendered.WriteString(setting + " = " + value + "\n")
 			continue

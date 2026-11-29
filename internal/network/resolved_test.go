@@ -92,6 +92,21 @@ func TestInitializeResolvedDNS(t *testing.T) {
 	if data, err := os.ReadFile(dropIn); err != nil || string(data) != want {
 		t.Fatalf("drop-in = %q, %v, want %q, nil", data, err, want)
 	}
+	if err := reconcileResolvedDNS(t.Context(), []netip.Addr{gateway}, []netip.Addr{newGateway}, dir,
+		expectCommands(t, []expectedCommand{mainPID, newReady, restart, mainPID, ready})); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileResolvedDNS(t.Context(), nil, []netip.Addr{gateway}, dir,
+		expectCommands(t, []expectedCommand{mainPID, ready, {invocation: restart.invocation, err: restartErr}})); !errors.Is(err, restartErr) {
+		t.Fatalf("last listener removal returned %v, want %v", err, restartErr)
+	}
+	if err := reconcileResolvedDNS(t.Context(), nil, []netip.Addr{gateway}, dir,
+		expectCommands(t, []expectedCommand{mainPID, ready, restart, mainPID, otherAddress})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dropIn); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("last listener removal should delete the drop-in, stat returned %v", err)
+	}
 	adminConfig := "[Resolve]\nDNSStubListenerExtra=10.201.57.1\n"
 	if err := os.WriteFile(dropIn, []byte(adminConfig), 0o644); err != nil {
 		t.Fatal(err)

@@ -54,6 +54,8 @@ go build -o appnet .
 | `appnet detach <service>` | `www` 通过受限入口，在应用停止或启动中断后调用。管理员永久下线服务时使用 `--remove`。 | 已停用且归属明确的网络资源及服务域名已清理。`--remove` 在清理成功后删除服务登记。 |
 | `appnet dnat add <service>` | 管理员以 root 权限发布本机已登记服务的 IPv4 端口。 | 持久记录映射，并使用 nftables 支持未排除的物理网卡入站流量及宿主机本地访问。 |
 | `appnet dnat remove` | 管理员按协议和宿主机端口撤回 Appnet 映射。 | 已撤回映射，后续启动时不会恢复该映射。 |
+| `appnet remove service <service>` | 管理员永久下线已登记的容器或 Pod。 | 删除 Podman 对象和该服务的 DNAT、域名、veth、接网记录与登记。 |
+| `appnet remove bridge <bridge>` | 管理员永久下线配置文件中登记的 bridge，以及依赖它的全部 Appnet 服务。 | 删除服务和 bridge，更新配置、NAT、隔离与 DNS。 |
 | `appnet status` | 管理员在部署后或排查故障时调用。可按本机项目或服务筛选。 | 只读显示选中服务的容器状态与接网状态。 |
 
 接网和清理的唯一位置参数 `<service>` 对应本机服务登记中的唯一标识。Cobra 提供 `--help`，各子命令通过 `RunE` 返回错误。成功退出码为 `0`，参数错误、权限错误及检查或操作失败返回非零退出码。错误信息包含失败环节，涉及容器时标记服务标识，供 systemd 写入 journal。等待超时和重试由 systemd 单元控制。
@@ -109,7 +111,7 @@ sudo appnet check --bridge br-backend
 
 验收时在两座 bridge 各运行一个测试容器或 Pod。先从宿主机确认两端的测试服务可访问，再从一个容器访问另一座 bridge 上的容器固定 IP 和端口，两个方向都应失败。使用 `sudo nft list table inet appnet_isolation` 确认对应规则的计数增加。同时验证同一 bridge 内互通、各自出站 DNS 和 SNAT、已发布端口以及一次开机恢复。
 
-回滚一座额外 bridge 时，先撤回相关 DNAT，停止该 bridge 上的服务并移除 Appnet 登记。再删除对应的 `[[bridges]]` 条目，或在确认后续配置改动可一并回滚时恢复备份。确认没有接口依赖后，移除试点 bridge 和它的解析文件，然后执行 `sudo appnet init` 恢复剩余网络。
+永久下线使用 `appnet remove bridge <bridge>`。该命令会同时删除该 bridge 上登记的容器和 Pod，具体流程见下方的永久下线与验证。
 
 ### 服务登记和清理
 
@@ -121,7 +123,26 @@ sudo appnet check --bridge br-backend
 | `appnet attach <service> --project <project> --owner-uid <uid> --pod-name <name> --ipv4 <ip>` | 管理员在 Pod 的 infra 容器初始化后、应用成员启动前调用。在 `--container-name` 和 `--pod-name` 中选择一项。Appnet 给整个 Pod 分配一个固定 IP 和一对 veth。 |
 | `appnet attach <service>` | 日常重启或重建时由服务启动流程调用，使用登记中的固定 IP 和容器身份，接网后将 `<service>.internal` 写入宿主机 `/etc/hosts`。 |
 | `appnet detach <service>` | 容器停止或启动失败后清理已停用的 veth 等运行时资源和该服务的 Appnet 域名记录，保留登记和 IP 分配。 |
-| `appnet detach <service> --remove` | 管理员永久下线服务时调用。先撤销该服务相关的宿主机端口映射并停止容器。清理网络成功后删除登记并释放 IP。 |
+| `appnet detach <service> --remove` | 管理员清理网络和登记时调用。先撤回相关宿主机端口映射并停止目标。清理网络成功后删除登记并释放 IP，Podman 对象由部署流程管理。 |
+
+### 永久下线与验证
+
+试点时选取可删除的容器、Pod 和 bridge，先停止并禁用可能自动重建这些服务的部署单元。由宿主机管理员使用 root 入口执行，Podman 操作按登记的 rootless UID 运行。独立容器和 Pod 都通过 Appnet 服务标识指定。Pod 移除包括其成员。系统命令和执行结果写入 stderr。 [Podman 容器删除](https://docs.podman.io/en/v5.4.2/markdown/podman-rm.1.html) [Podman Pod 删除](https://docs.podman.io/en/latest/markdown/podman-pod-rm.1.html)
+
+```sh
+sudo env -u SUDO_UID /usr/local/bin/appnet remove service appnet-http-test
+sudo env -u SUDO_UID /usr/local/bin/appnet remove bridge br-backend
+```
+
+`remove service` 撤回该服务的所有 Appnet DNAT，停止并删除 Podman 对象，清理 Appnet 管理的 `/etc/hosts` 记录、veth 和运行时记录，最后删除登记并释放固定 IP。bridge 的 SNAT 和网关 DNS 由同一 bridge 上的服务共用。
+
+`remove bridge` 以 `/etc/appnet/config.toml` 为准。它会检查网桥归属和端口，遇到不受 Appnet 管理的端口会报错。通过检查后，它移除该 bridge 上登记的容器和 Pod，再清理接口、SNAT、DNAT 残留、隔离规则、容器解析文件和对应的 systemd-resolved 监听。撤回最后一个 Appnet 监听后会移除 Appnet 的 resolved drop-in。命令先备份配置文件及对应的容器解析文件，清理成功后才写入新配置。新配置使用标准模板排版。删除默认 bridge 后，`[host]` 写入 `bridge_disabled = true`，剩余 bridge 保持各自的名称与 DNS 文件，新服务登记时须用 `--bridge`。删除最后一座 bridge 后，开机执行 `appnet init` 时可使用零 bridge 配置。
+
+验收时以部署用户执行 `podman container exists` 或 `podman pod exists`，确认目标不存在。以管理员确认服务登记、`/etc/hosts`、`ip link`、`nft list table ip appnet_snat`、`nft list table ip appnet_dnat` 及 `ss -lntup 'sport = :53'` 的对应资源已清理。验证其他 bridge 上的服务和 DNS 仍可用，再重复执行删除命令并确认不会影响其他资源。出现中途失败时，修复日志报告的问题并重试同一命令。宿主机自管的独立出口策略路由按对应网络配置撤回。
+
+恢复 bridge 时，可核对命令打印的备份，确认可以覆盖后续变更后恢复 TOML 和解析文件，再运行 `sudo appnet init`。已删除的容器或 Pod 需要由原部署流程重新创建、登记和发布端口。
+
+### 接网约定与验收
 
 Appnet 串行校验和更新登记文件，并使用原子替换写入。首次接网或写入失败时回滚本次新增的网络资源，保留已有登记。普通启停入口只接受已授权的服务标识，登记新服务或永久删除登记使用管理员入口。需要更换固定 IP 或容器名时，管理员先按下线流程清理旧登记，再登记新参数。
 

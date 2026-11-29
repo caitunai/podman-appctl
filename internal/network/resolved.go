@@ -12,10 +12,12 @@ import (
 	"strings"
 
 	"github.com/caitunai/appnet/internal/atomicfile"
+	"github.com/caitunai/appnet/internal/config"
 )
 
 const (
 	resolvedUnit         = "systemd-resolved.service"
+	resolvedDirectory    = "/etc/systemd/resolved.conf.d"
 	resolvedDropIn       = "60-appnet-dns.conf"
 	resolvedDropInHeader = "# Managed by Appnet.\n[Resolve]\n"
 	resolvedExtra        = "DNSStubListenerExtra="
@@ -42,8 +44,32 @@ func usesResolvedStub(resolvConf, stub string) (bool, error) {
 }
 
 func initializeResolvedDNS(ctx context.Context, gateways []netip.Addr, directory string, run commandRunner) error {
-	if err := os.MkdirAll(directory, 0o755); err != nil {
-		return fmt.Errorf("create resolved configuration directory: %w", err)
+	return reconcileResolvedDNS(ctx, gateways, nil, directory, run)
+}
+
+func bridgeGateways(networks config.HostNetworks) []netip.Addr {
+	gateways := make([]netip.Addr, 0, len(networks))
+	for _, host := range networks {
+		gateways = append(gateways, host.Gateway.Addr())
+	}
+	return gateways
+}
+
+func removeBridgeDNS(ctx context.Context, gateway netip.Addr, remaining config.HostNetworks, run commandRunner) error {
+	if _, err := os.Lstat(filepath.Join(resolvedDirectory, resolvedDropIn)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return reconcileResolvedDNS(ctx, bridgeGateways(remaining), []netip.Addr{gateway}, resolvedDirectory, run)
+}
+
+func reconcileResolvedDNS(ctx context.Context, gateways, retired []netip.Addr, directory string, run commandRunner) error {
+	if len(gateways) != 0 {
+		if err := os.MkdirAll(directory, 0o755); err != nil {
+			return fmt.Errorf("create resolved configuration directory: %w", err)
+		}
 	}
 	root, err := os.OpenRoot(directory)
 	if err != nil {
@@ -54,21 +80,30 @@ func initializeResolvedDNS(ctx context.Context, gateways []netip.Addr, directory
 	if err != nil {
 		return fmt.Errorf("write %q: %w", filepath.Join(directory, resolvedDropIn), err)
 	}
-	if !changed {
-		ready, err := resolvedListening(ctx, gateways, run)
-		if err != nil || ready {
+	ready := false
+	if !changed || len(retired) != 0 {
+		ready, err = resolvedListening(ctx, gateways, run, retired...)
+		if err != nil {
 			return err
 		}
 	}
-	if _, err := run(ctx, "systemctl", "restart", resolvedUnit); err != nil {
-		return err
-	}
-	ready, err := resolvedListening(ctx, gateways, run)
-	if err != nil {
-		return err
-	}
 	if !ready {
-		return fmt.Errorf("%s is not listening on both UDP and TCP port 53 at the configured gateways %v", resolvedUnit, gateways)
+		if _, err := run(ctx, "systemctl", "restart", resolvedUnit); err != nil {
+			return err
+		}
+		ready, err = resolvedListening(ctx, gateways, run, retired...)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return fmt.Errorf("%s is not listening on both UDP and TCP port 53 at the configured gateways %v or still listening at removed gateways %v", resolvedUnit, gateways, retired)
+		}
+	}
+	if len(gateways) == 0 {
+		// Keep the managed file until the previous sockets are confirmed closed so a retry can reconcile it.
+		if err := root.Remove(resolvedDropIn); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove resolved drop-in: %w", err)
+		}
 	}
 	return nil
 }
@@ -82,6 +117,9 @@ func writeResolvedDropIn(root *os.Root, gateways []netip.Addr) (bool, error) {
 	want := desired.String()
 	info, err := root.Lstat(resolvedDropIn)
 	if errors.Is(err, os.ErrNotExist) {
+		if len(gateways) == 0 {
+			return false, nil
+		}
 		err = atomicfile.Write(root, resolvedDropIn, []byte(want), 0o644, false)
 		return err == nil, err
 	}
@@ -100,7 +138,7 @@ func writeResolvedDropIn(root *os.Root, gateways []netip.Addr) (bool, error) {
 		return false, nil
 	}
 	previous, managed := strings.CutPrefix(current, resolvedDropInHeader)
-	if !managed || previous == "" || !strings.HasSuffix(previous, "\n") {
+	if !managed || (previous != "" && !strings.HasSuffix(previous, "\n")) {
 		return false, errors.New("existing drop-in is not managed by Appnet")
 	}
 	for line := range strings.Lines(previous) {
@@ -113,7 +151,7 @@ func writeResolvedDropIn(root *os.Root, gateways []netip.Addr) (bool, error) {
 	return err == nil, err
 }
 
-func resolvedListening(ctx context.Context, gateways []netip.Addr, run commandRunner) (bool, error) {
+func resolvedListening(ctx context.Context, gateways []netip.Addr, run commandRunner, retired ...netip.Addr) (bool, error) {
 	output, err := run(ctx, "systemctl", "show", "--property=MainPID", "--value", resolvedUnit)
 	if err != nil {
 		return false, err
@@ -123,7 +161,7 @@ func resolvedListening(ctx context.Context, gateways []netip.Addr, run commandRu
 		return false, fmt.Errorf("unexpected MainPID for %s: %q", resolvedUnit, output)
 	}
 	if pid == 0 {
-		return false, nil
+		return len(gateways) == 0, nil
 	}
 	output, err = run(ctx, "ss", "-H", "-4", "-lntup", "sport = :53")
 	if err != nil {
@@ -133,11 +171,18 @@ func resolvedListening(ctx context.Context, gateways []netip.Addr, run commandRu
 	for _, gateway := range gateways {
 		endpoints[net.JoinHostPort(gateway.String(), "53")] = 0
 	}
+	removed := make(map[string]bool, len(retired))
+	for _, gateway := range retired {
+		removed[net.JoinHostPort(gateway.String(), "53")] = true
+	}
 	owner := ",pid=" + strconv.Itoa(pid) + ","
 	for line := range strings.Lines(string(output)) {
 		fields := strings.Fields(line)
 		if len(fields) < 6 || !strings.Contains(line, owner) {
 			continue
+		}
+		if removed[fields[4]] {
+			return false, nil
 		}
 		if _, expected := endpoints[fields[4]]; !expected {
 			continue

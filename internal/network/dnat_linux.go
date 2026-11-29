@@ -132,7 +132,7 @@ func RemoveDNAT(ctx context.Context, log io.Writer, protocol string, port uint16
 
 func (store *serviceStore) initializeDNAT(ctx context.Context, networks config.HostNetworks, run commandRunner) error {
 	forwards, err := store.loadForwards()
-	if err != nil || forwards == nil {
+	if err != nil {
 		return err
 	}
 	plan, err := resolveDNAT(ctx, run, networks, store.entries, forwards)

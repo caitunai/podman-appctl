@@ -159,12 +159,16 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 	if err != nil {
 		return ServiceNetwork{}, err
 	}
-	if !registered && bridge != "" && bridge != networks[0].Bridge {
-		entry.BridgeName = bridge
+	selected := entry.BridgeName
+	if !registered && bridge != "" {
+		selected = bridge
 	}
-	host, err := networks.Bridge(entry.BridgeName)
+	host, err := networks.Bridge(selected)
 	if err != nil {
 		return ServiceNetwork{}, err
+	}
+	if !registered && !host.Primary {
+		entry.BridgeName = host.Bridge
 	}
 	if bridge != "" && bridge != host.Bridge {
 		return ServiceNetwork{}, fmt.Errorf("service %q belongs to bridge %q, not %q", service, host.Bridge, bridge)
@@ -416,7 +420,11 @@ func (store *serviceStore) detach(ctx context.Context, commands serviceCommands,
 			if err != nil {
 				return ServiceNetwork{}, err
 			}
-			actual = networks[0].Bridge
+			primary, err := networks.Bridge("")
+			if err != nil {
+				return ServiceNetwork{}, err
+			}
+			actual = primary.Bridge
 		}
 		if bridge != actual {
 			return ServiceNetwork{}, fmt.Errorf("service %q belongs to bridge %q, not %q", service, actual, bridge)
