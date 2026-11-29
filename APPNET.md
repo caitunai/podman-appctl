@@ -144,6 +144,8 @@ MySQL、持久化 Redis 的地址固定到实际承载数据的实例。使用�
 
 初始化只补齐缺少的 bridge、网关、接口启用状态和 IPv4 转发，并在变更后重新查询确认结果。已完成的步骤可在中断后继续复用。稳定状态下重复执行只读取状态。调用 `ip` 和 `sysctl` 时会将命令参数、子进程的标准输出和标准错误以及退出状态写到 Appnet 的标准错误，systemd 会收集到 journal。
 
+在试点主机运行 `sudo appnet check`，可只读验证生效配置、内网网卡和地址、bridge 归属和启用状态、网关、直连路由、子网冲突以及 IPv4 转发。使用配置命令默认生成的文件时，需要对应的读取权限。查询命令和结果写入标准错误。条件齐备时，标准输出显示 `Host network is ready`，退出码为 `0`。条件缺失或冲突时，命令说明原因并返回非零退出码。尚未接入 veth 的空 bridge 可以通过检查。
+
 验收时先记录目标主机的转发状态，以普通用户运行 `go test ./...`，再由管理员在试点主机运行 `sudo appnet init`。成功时应出现 `Host network is ready`，并能查到配置指定的网关、对应的直连路由和 `net.ipv4.ip_forward=1`。再次运行应只有查询命令。若需回滚试点，先停止使用该 bridge 的容器和自动初始化单元，只删除本次试点创建的 bridge，再根据先前记录及其他业务依赖恢复转发设置。修改 `net.ipv4.ip_forward` 会重置部分 IPv4 内核参数，恢复时同时核对宿主机现有的 sysctl 配置。参考 [IPv4 转发设置](https://docs.kernel.org/networking/ip-sysctl.html)。
 
 管理员运行 `sudo appnet install service`，创建权限为 `0644` 的 `/etc/systemd/system/appnet.service`。生成的 unit 默认运行 `/usr/local/bin/appnet init`。如果二进制文件安装在其他由 root 管理的位置，先修改 unit 的 `ExecStart`，再按命令打印的步骤校验配置、重新加载 unit、启用并启动服务、查看状态和日志。`systemctl` 和 `journalctl` 均由管理员手动执行。需要撤回开机启动时，运行 `sudo systemctl disable --now appnet.service`。

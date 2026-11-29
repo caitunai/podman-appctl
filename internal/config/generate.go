@@ -64,7 +64,8 @@ func generate(path string, mode Mode, defaults hostSettings) (Result, error) {
 	if err != nil {
 		return result, fmt.Errorf("inspect configuration directory %q: %w", directory, err)
 	}
-	if !info.IsDir() || !protected(info) {
+	uid := uint32(os.Geteuid())
+	if !info.IsDir() || !protected(info, uid) {
 		return result, fmt.Errorf("configuration directory %q must be owned by the invoking user and writable only by its owner", directory)
 	}
 
@@ -82,7 +83,7 @@ func generate(path string, mode Mode, defaults hostSettings) (Result, error) {
 	if err != nil {
 		return result, fmt.Errorf("inspect open configuration directory: %w", err)
 	}
-	if !os.SameFile(info, openedInfo) || !protected(openedInfo) {
+	if !os.SameFile(info, openedInfo) || !protected(openedInfo, uid) {
 		return result, fmt.Errorf("configuration directory %q changed while opening it", directory)
 	}
 	// All config writers lock the same directory through backup and publication.
@@ -99,7 +100,7 @@ func generate(path string, mode Mode, defaults hostSettings) (Result, error) {
 		return result, fmt.Errorf("configuration %q already exists (use --new or --overwrite)", path)
 	case active == nil && mode == Overwrite:
 		return result, fmt.Errorf("configuration %q does not exist (use appnet config to create it)", path)
-	case active != nil && (!active.Mode().IsRegular() || !protected(active)):
+	case active != nil && (!active.Mode().IsRegular() || !protected(active, uid)):
 		return result, fmt.Errorf("configuration %q must be a regular file owned by the invoking user and writable only by its owner", path)
 	}
 
@@ -157,9 +158,9 @@ func renderTemplate(defaults hostSettings) ([]byte, []string) {
 	return rendered.Bytes(), missing
 }
 
-func protected(info os.FileInfo) bool {
+func protected(info os.FileInfo, uid uint32) bool {
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && stat.Uid == uint32(os.Geteuid()) && info.Mode().Perm()&0o022 == 0
+	return ok && stat.Uid == uid && info.Mode().Perm()&0o022 == 0
 }
 
 func publishTimestamped(root *os.Root, prefix, extension string, contents []byte) (string, error) {

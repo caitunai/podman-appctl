@@ -39,14 +39,39 @@ func expectInspection(links, routes, forwarding string) []expectedCommand {
 	}
 }
 
-func TestInitializeHostNetwork(t *testing.T) {
-	host := config.HostNetwork{
+func testHostNetwork() config.HostNetwork {
+	return config.HostNetwork{
 		Bridge:       "br-app",
 		Subnet:       netip.MustParsePrefix("10.201.1.0/24"),
 		Gateway:      netip.MustParsePrefix("10.201.1.1/24"),
 		LANInterface: "ens18",
 		LANAddress:   netip.MustParseAddr("172.17.37.116"),
 	}
+}
+
+func expectCommands(t *testing.T, pending []expectedCommand) commandRunner {
+	t.Helper()
+	t.Cleanup(func() {
+		if len(pending) != 0 {
+			t.Errorf("%d expected commands were skipped, first: %s", len(pending), pending[0].invocation)
+		}
+	})
+	return func(_ context.Context, name string, args ...string) ([]byte, error) {
+		invocation := strings.Join(append([]string{name}, args...), " ")
+		if len(pending) == 0 {
+			t.Fatalf("unexpected command: %s", invocation)
+		}
+		expected := pending[0]
+		pending = pending[1:]
+		if invocation != expected.invocation {
+			t.Fatalf("command = %q, want %q", invocation, expected.invocation)
+		}
+		return []byte(expected.output), expected.err
+	}
+}
+
+func TestInitializeHostNetwork(t *testing.T) {
+	host := testHostNetwork()
 	linkAdd := expectedCommand{invocation: "ip link add name br-app group 1095782478 type bridge"}
 	addressAdd := expectedCommand{invocation: "ip -4 address add 10.201.1.1/24 broadcast + dev br-app"}
 	linkUp := expectedCommand{invocation: "ip link set dev br-app up"}
@@ -94,33 +119,17 @@ func TestInitializeHostNetwork(t *testing.T) {
 		{
 			name:     "does not report success if forwarding is still off after writes",
 			commands: append(append(slices.Clone(initial), linkAdd, addressAdd, linkUp, forward), expectInspection("["+lanLink+","+bridgeReady+"]", bridgeRoutes, "0")...),
-			want:     "verify host network: sysctl -w net.ipv4.ip_forward=1 is still required",
+			want:     "verify host network: host network is not ready: net.ipv4.ip_forward is 0, expected 1",
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			pending := test.commands
-			run := func(_ context.Context, name string, args ...string) ([]byte, error) {
-				invocation := strings.Join(append([]string{name}, args...), " ")
-				if len(pending) == 0 {
-					t.Fatalf("unexpected command: %s", invocation)
-				}
-				expected := pending[0]
-				pending = pending[1:]
-				if invocation != expected.invocation {
-					t.Fatalf("command = %q, want %q", invocation, expected.invocation)
-				}
-				return []byte(expected.output), expected.err
-			}
-			err := initialize(t.Context(), host, run)
+			err := initialize(t.Context(), host, expectCommands(t, test.commands))
 			switch {
 			case test.want == "" && err != nil:
 				t.Errorf("initialize returned %v, want success", err)
 			case test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)):
 				t.Errorf("initialize returned %v, want %q", err, test.want)
-			}
-			if len(pending) != 0 {
-				t.Errorf("%d expected commands were skipped, first: %s", len(pending), pending[0].invocation)
 			}
 		})
 	}

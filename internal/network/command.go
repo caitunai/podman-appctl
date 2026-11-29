@@ -10,6 +10,14 @@ import (
 	"strings"
 )
 
+type commandRunner func(context.Context, string, ...string) ([]byte, error)
+
+func loggedCommands(log io.Writer) commandRunner {
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return runCommand(ctx, log, name, args...)
+	}
+}
+
 func runCommand(ctx context.Context, log io.Writer, name string, args ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, name, args...)
 	var invocation strings.Builder

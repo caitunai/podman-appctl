@@ -21,8 +21,6 @@ const (
 	ipv4Forwarding = "net.ipv4.ip_forward"
 )
 
-type commandRunner func(context.Context, string, ...string) ([]byte, error)
-
 type link struct {
 	Name     string   `json:"ifname"`
 	Group    string   `json:"group"`
@@ -53,6 +51,13 @@ type hostState struct {
 	forwarding bool
 }
 
+type hostReadiness struct {
+	bridgeExists bool
+	bridgeUp     bool
+	gatewaySet   bool
+	forwarding   bool
+}
+
 // Initialize creates or completes the configured host network and verifies its state.
 func Initialize(ctx context.Context, log io.Writer) error {
 	if runtime.GOOS != "linux" {
@@ -65,9 +70,7 @@ func Initialize(ctx context.Context, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return initialize(ctx, host, func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		return runCommand(ctx, log, name, args...)
-	})
+	return initialize(ctx, host, loggedCommands(log))
 }
 
 func initialize(ctx context.Context, host config.HostNetwork, run commandRunner) error {
@@ -75,9 +78,13 @@ func initialize(ctx context.Context, host config.HostNetwork, run commandRunner)
 	if err != nil {
 		return err
 	}
-	steps, err := state.plan(host)
-	if err != nil || len(steps) == 0 {
+	readiness, err := state.assess(host)
+	if err != nil {
 		return err
+	}
+	steps := readiness.initializationCommands(host)
+	if len(steps) == 0 {
+		return nil
 	}
 	for _, step := range steps {
 		if _, err := run(ctx, step[0], step[1:]...); err != nil {
@@ -85,16 +92,8 @@ func initialize(ctx context.Context, host config.HostNetwork, run commandRunner)
 		}
 	}
 
-	state, err = inspectHost(ctx, run)
-	if err != nil {
+	if err := check(ctx, host, run); err != nil {
 		return fmt.Errorf("verify host network: %w", err)
-	}
-	pending, err := state.plan(host)
-	if err != nil {
-		return fmt.Errorf("verify host network: %w", err)
-	}
-	if len(pending) != 0 {
-		return fmt.Errorf("verify host network: %s is still required", strings.Join(pending[0], " "))
 	}
 	return nil
 }
@@ -129,15 +128,16 @@ func inspectHost(ctx context.Context, run commandRunner) (hostState, error) {
 	return state, nil
 }
 
-func (state hostState) plan(host config.HostNetwork) ([][]string, error) {
-	var bridgeExists, bridgeUp, gatewaySet, lanReady bool
+func (state hostState) assess(host config.HostNetwork) (hostReadiness, error) {
+	readiness := hostReadiness{forwarding: state.forwarding}
+	var lanReady bool
 	for _, iface := range state.links {
 		up := slices.Contains(iface.Flags, "UP")
 		if iface.Name == host.Bridge {
 			if iface.LinkInfo.Kind != "bridge" || iface.Group != bridgeGroup || iface.Master != "" {
-				return nil, fmt.Errorf("interface %q is not a standalone Appnet bridge", host.Bridge)
+				return hostReadiness{}, fmt.Errorf("interface %q is not a standalone Appnet bridge", host.Bridge)
 			}
-			bridgeExists, bridgeUp = true, up
+			readiness.bridgeExists, readiness.bridgeUp = true, up
 		}
 		for _, address := range iface.Addresses {
 			if address.Family != "inet" {
@@ -145,17 +145,17 @@ func (state hostState) plan(host config.HostNetwork) ([][]string, error) {
 			}
 			prefix := netip.PrefixFrom(address.Local, address.Bits)
 			if !address.Local.Is4() || !prefix.IsValid() {
-				return nil, fmt.Errorf("invalid IPv4 address reported for interface %q", iface.Name)
+				return hostReadiness{}, fmt.Errorf("invalid IPv4 address reported for interface %q", iface.Name)
 			}
 			if iface.Name == host.Bridge {
 				if prefix != host.Gateway {
-					return nil, fmt.Errorf("unexpected IPv4 address %s on Appnet bridge %q, expected %s", prefix, host.Bridge, host.Gateway)
+					return hostReadiness{}, fmt.Errorf("unexpected IPv4 address %s on Appnet bridge %q, expected %s", prefix, host.Bridge, host.Gateway)
 				}
-				gatewaySet = true
+				readiness.gatewaySet = true
 				continue
 			}
 			if host.Subnet.Overlaps(prefix) {
-				return nil, fmt.Errorf("container subnet %s overlaps address %s on interface %q", host.Subnet, prefix, iface.Name)
+				return hostReadiness{}, fmt.Errorf("container subnet %s overlaps address %s on interface %q", host.Subnet, prefix, iface.Name)
 			}
 			if iface.Name == host.LANInterface && up && iface.Master != host.Bridge && address.Local == host.LANAddress {
 				lanReady = true
@@ -163,7 +163,7 @@ func (state hostState) plan(host config.HostNetwork) ([][]string, error) {
 		}
 	}
 	if !lanReady {
-		return nil, fmt.Errorf("LAN interface %q must be up with IPv4 address %s and outside the Appnet bridge", host.LANInterface, host.LANAddress)
+		return hostReadiness{}, fmt.Errorf("LAN interface %q must be up with IPv4 address %s and outside the Appnet bridge", host.LANInterface, host.LANAddress)
 	}
 	var connectedRoute bool
 	for _, entry := range state.routes {
@@ -178,12 +178,12 @@ func (state hostState) plan(host config.HostNetwork) ([][]string, error) {
 		}
 		prefix, err := netip.ParsePrefix(destination)
 		if err != nil || !prefix.Addr().Is4() {
-			return nil, fmt.Errorf("invalid IPv4 route destination %q", entry.Destination)
+			return hostReadiness{}, fmt.Errorf("invalid IPv4 route destination %q", entry.Destination)
 		}
 		if prefix.Bits() == 0 || !host.Subnet.Overlaps(prefix) {
 			continue
 		}
-		if gatewaySet && entry.Device == host.Bridge && entry.Protocol == "kernel" {
+		if readiness.gatewaySet && entry.Device == host.Bridge && entry.Protocol == "kernel" {
 			// Linux installs connected, local and broadcast routes for the gateway address.
 			switch entry.Type {
 			case "", "unicast":
@@ -201,24 +201,27 @@ func (state hostState) plan(host config.HostNetwork) ([][]string, error) {
 				}
 			}
 		}
-		return nil, fmt.Errorf("container subnet %s overlaps IPv4 route %s (device %q)", host.Subnet, prefix, entry.Device)
+		return hostReadiness{}, fmt.Errorf("container subnet %s overlaps IPv4 route %s (device %q)", host.Subnet, prefix, entry.Device)
 	}
-	if bridgeUp && gatewaySet && !connectedRoute {
-		return nil, fmt.Errorf("missing connected route for %s on Appnet bridge %q", host.Subnet, host.Bridge)
+	if readiness.bridgeUp && readiness.gatewaySet && !connectedRoute {
+		return hostReadiness{}, fmt.Errorf("missing connected route for %s on Appnet bridge %q", host.Subnet, host.Bridge)
 	}
+	return readiness, nil
+}
 
+func (readiness hostReadiness) initializationCommands(host config.HostNetwork) [][]string {
 	var steps [][]string
-	if !bridgeExists {
+	if !readiness.bridgeExists {
 		steps = append(steps, []string{"ip", "link", "add", "name", host.Bridge, "group", bridgeGroup, "type", "bridge"})
 	}
-	if !gatewaySet {
+	if !readiness.gatewaySet {
 		steps = append(steps, []string{"ip", "-4", "address", "add", host.Gateway.String(), "broadcast", "+", "dev", host.Bridge})
 	}
-	if !bridgeUp {
+	if !readiness.bridgeUp {
 		steps = append(steps, []string{"ip", "link", "set", "dev", host.Bridge, "up"})
 	}
-	if !state.forwarding {
+	if !readiness.forwarding {
 		steps = append(steps, []string{"sysctl", "-w", ipv4Forwarding + "=1"})
 	}
-	return steps, nil
+	return steps
 }

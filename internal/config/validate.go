@@ -36,15 +36,15 @@ type HostNetwork struct {
 	LANAddress   netip.Addr
 }
 
-// LoadHost reads the active configuration from the protected configuration directory.
+// LoadHost reads the active configuration from the root-owned configuration directory.
 func LoadHost() (HostNetwork, error) {
 	dir := filepath.Dir(DefaultPath)
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return HostNetwork{}, fmt.Errorf("inspect host configuration directory %q: %w", dir, err)
 	}
-	if !info.IsDir() || !protected(info) {
-		return HostNetwork{}, fmt.Errorf("host configuration directory %q must be owned by the invoking user and writable only by its owner", dir)
+	if !info.IsDir() || !protected(info, 0) {
+		return HostNetwork{}, fmt.Errorf("host configuration directory %q must be owned by root and writable only by root", dir)
 	}
 	return loadHost(DefaultPath, true)
 }
@@ -73,8 +73,8 @@ func loadHost(path string, active bool) (HostNetwork, error) {
 	if !info.Mode().IsRegular() {
 		return HostNetwork{}, fmt.Errorf("host configuration %q must be a regular file", path)
 	}
-	if active && !protected(info) {
-		return HostNetwork{}, fmt.Errorf("host configuration %q must be owned by the invoking user and writable only by its owner", path)
+	if active && !protected(info, 0) {
+		return HostNetwork{}, fmt.Errorf("host configuration %q must be owned by root and writable only by root", path)
 	}
 
 	loader := viper.NewWithOptions(viper.WithDecoderRegistry(hostTOMLRegistry{viper.NewCodecRegistry()}))
