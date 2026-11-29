@@ -58,7 +58,7 @@ type hostReadiness struct {
 	forwarding   bool
 }
 
-// Initialize prepares the configured host network and the applicable DNS listener.
+// Initialize prepares the configured host network, SNAT, and the applicable DNS listener.
 func Initialize(ctx context.Context, log io.Writer) error {
 	if runtime.GOOS != "linux" {
 		return errors.New("initializing the host network requires Linux")
@@ -73,6 +73,9 @@ func Initialize(ctx context.Context, log io.Writer) error {
 	run := loggedCommands(log)
 	if err := initialize(ctx, host, run); err != nil {
 		return err
+	}
+	if err := initializeSNAT(ctx, host, run); err != nil {
+		return fmt.Errorf("configure Appnet IPv4 SNAT: %w", err)
 	}
 	if err := pruneServiceHosts(); err != nil {
 		return fmt.Errorf("prune stale Appnet records in /etc/hosts: %w", err)

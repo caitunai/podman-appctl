@@ -1,6 +1,7 @@
 # Appnet 默认配置。appnet config 将此模板写入 /etc/appnet/config.toml。
 # 确认探测到的本机参数并补齐留空字段，先执行 appnet config validate，再执行 appnet init。
-# 防火墙规则由宿主机防火墙管理。部署时由 appnet 维护 /var/lib/appnet/services.toml。
+# appnet init 管理出站 SNAT。入站端口映射和转发放行由宿主机防火墙管理。
+# 部署时由 appnet 维护 /var/lib/appnet/services.toml。
 
 version = 1
 
@@ -21,7 +22,7 @@ veth_prefix = "ap"
 subnet = ""
 gateway = ""
 
-# 填写宿主机实际使用的内网网卡和 IPv4 地址，地址字段只填写 IP。
+# 填写宿主机实际使用的内网网卡和 IPv4 地址。出站 SNAT 使用此网卡和地址。
 # lan_interface 示例：ens18。lan_address 示例：172.17.37.116。
 lan_interface = ""
 lan_address = ""
