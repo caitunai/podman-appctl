@@ -92,13 +92,11 @@ func initialize(ctx context.Context, host config.HostNetwork, run commandRunner)
 
 func inspectHost(ctx context.Context, run commandRunner) (hostState, error) {
 	var state hostState
-	links, err := run(ctx, "ip", "-j", "-N", "-d", "address", "show")
+	links, err := inspectInterfaceAddresses(ctx, run)
 	if err != nil {
 		return state, err
 	}
-	if err := json.Unmarshal(links, &state.links); err != nil {
-		return state, fmt.Errorf("decode interface addresses from ip: %w", err)
-	}
+	state.links = links
 	routes, err := run(ctx, "ip", "-j", "-4", "route", "show", "table", "all")
 	if err != nil {
 		return state, err
@@ -118,6 +116,18 @@ func inspectHost(ctx context.Context, run commandRunner) (hostState, error) {
 		return state, fmt.Errorf("unexpected %s value %q", ipv4Forwarding, value)
 	}
 	return state, nil
+}
+
+func inspectInterfaceAddresses(ctx context.Context, run commandRunner) ([]link, error) {
+	output, err := run(ctx, "ip", "-j", "-N", "-d", "address", "show")
+	if err != nil {
+		return nil, err
+	}
+	var links []link
+	if err := json.Unmarshal(output, &links); err != nil {
+		return nil, fmt.Errorf("decode interface addresses from ip: %w", err)
+	}
+	return links, nil
 }
 
 func (state hostState) assess(host config.HostNetwork) (hostReadiness, error) {

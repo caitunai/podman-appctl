@@ -33,16 +33,20 @@ func newStatusCommand(readStatus func(context.Context, io.Writer, network.Status
 				filter.Service = args[0]
 			}
 			report, queryErr := readStatus(command.Context(), command.ErrOrStderr(), filter)
-			data, err := json.Marshal(report)
-			if err != nil {
-				return errors.Join(queryErr, fmt.Errorf("encode status: %w", err))
-			}
-			if _, err := command.OutOrStdout().Write(append(data, '\n')); err != nil {
-				return errors.Join(queryErr, fmt.Errorf("write status: %w", err))
-			}
-			return queryErr
+			return writeJSONResult(command.OutOrStdout(), "status", report, queryErr)
 		},
 	}
 	command.Flags().StringVar(&filter.Project, "project", "", "Report all registered services in this project")
 	return command
+}
+
+func writeJSONResult(output io.Writer, label string, value any, queryErr error) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return errors.Join(queryErr, fmt.Errorf("encode %s: %w", label, err))
+	}
+	if _, err := output.Write(append(data, '\n')); err != nil {
+		return errors.Join(queryErr, fmt.Errorf("write %s: %w", label, err))
+	}
+	return queryErr
 }

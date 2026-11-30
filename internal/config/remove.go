@@ -12,15 +12,15 @@ import (
 	"github.com/caitunai/appnet/internal/atomicfile"
 )
 
-// RemoveBridge applies cleanup before publishing the new configuration so a failed removal can be retried.
-func RemoveBridge(name string, cleanup func(HostNetwork, HostNetworks, HostNetworks) error) (Result, error) {
+// RemoveBridge authorizes the caller and runs cleanup before publishing the new configuration.
+func RemoveBridge(name string, caller uint32, prepare func(HostNetwork, HostNetworks, HostNetworks) (func() error, error)) (Result, error) {
 	if os.Geteuid() != 0 {
 		return Result{}, errors.New("removing a bridge configuration requires root")
 	}
-	return removeBridge(DefaultPath, name, cleanup)
+	return removeBridge(DefaultPath, name, caller, prepare)
 }
 
-func removeBridge(path, bridge string, cleanup func(HostNetwork, HostNetworks, HostNetworks) error) (result Result, err error) {
+func removeBridge(path, bridge string, caller uint32, prepare func(HostNetwork, HostNetworks, HostNetworks) (func() error, error)) (result Result, err error) {
 	if err := validateInterface("bridge", bridge); err != nil {
 		return result, err
 	}
@@ -58,10 +58,14 @@ func removeBridge(path, bridge string, cleanup func(HostNetwork, HostNetworks, H
 	if err != nil {
 		return result, err
 	}
+	if caller != 0 && caller != target.OwnerUID {
+		return result, fmt.Errorf("UID %d is not authorized to remove bridge %q", caller, bridge)
+	}
 	resolver := "resolv." + bridge + ".conf"
 	if target.Primary {
 		settings.Host.BridgeDisabled = true
 		settings.Host.Bridge, settings.Host.Subnet, settings.Host.Gateway = "", "", ""
+		settings.Host.OwnerUID = 0
 		resolver = resolverName
 	} else {
 		settings.Bridges = slices.DeleteFunc(settings.Bridges, func(item bridgeSettings) bool { return item.Bridge == bridge })
@@ -84,6 +88,10 @@ func removeBridge(path, bridge string, cleanup func(HostNetwork, HostNetworks, H
 	if resolverInfo != nil && (!resolverInfo.Mode().IsRegular() || !protected(resolverInfo, uid)) {
 		return result, fmt.Errorf("resolver file %q must be a regular file owned and writable only by its owner", filepath.Join(directory, resolver))
 	}
+	cleanup, err := prepare(target, current, remaining)
+	if err != nil {
+		return result, err
+	}
 	stamp := time.Now().UTC().Format(time.RFC3339)
 	_, result.BackupPath, err = backupConfigFile(root, name, stamp)
 	if err != nil {
@@ -98,7 +106,7 @@ func removeBridge(path, bridge string, cleanup func(HostNetwork, HostNetworks, H
 	if err := dir.Sync(); err != nil {
 		return result, fmt.Errorf("sync bridge removal backups: %w", err)
 	}
-	if err := cleanup(target, current, remaining); err != nil {
+	if err := cleanup(); err != nil {
 		return result, err
 	}
 	if resolverInfo != nil {

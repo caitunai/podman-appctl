@@ -100,15 +100,8 @@ type StatusSocket struct {
 }
 
 type StatusDNAT struct {
-	Service           string     `json:"service"`
-	Protocol          string     `json:"protocol"`
-	HostPort          uint16     `json:"host_port"`
-	ContainerPort     uint16     `json:"container_port"`
-	TargetIPv4        netip.Addr `json:"target_ipv4,omitzero"`
-	ExcludeInterfaces []string   `json:"exclude_interfaces"`
-	State             string     `json:"state"`
-	RouteLocalnet     *bool      `json:"route_localnet"`
-	TargetListener    string     `json:"target_listener"`
+	DNATEntry
+	TargetListener string `json:"target_listener"`
 }
 
 type StatusIssue struct {

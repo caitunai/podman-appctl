@@ -46,7 +46,7 @@ type attachment struct {
 	VethGroup     uint32       `json:"veth_group"`
 }
 
-func (entry Registration) validate(service string) error {
+func (entry Registration) validate(service string, requireIPv4 bool) error {
 	if !serviceName.MatchString(service) || !serviceName.MatchString(entry.Project) {
 		return fmt.Errorf("invalid service or project name for %q", service)
 	}
@@ -57,7 +57,7 @@ func (entry Registration) validate(service string) error {
 	if entry.OwnerUID == 0 || entry.OwnerUID == ^uint32(0) {
 		return fmt.Errorf("service %q requires a valid rootless owner UID", service)
 	}
-	if !entry.IPv4.Is4() || !entry.IPv4.IsGlobalUnicast() {
+	if (requireIPv4 || entry.IPv4.IsValid()) && (!entry.IPv4.Is4() || !entry.IPv4.IsGlobalUnicast()) {
 		return fmt.Errorf("service %q requires a unicast IPv4 address", service)
 	}
 	return nil
@@ -87,7 +87,7 @@ func serviceNetwork(service string, entry Registration, current attachment) Serv
 
 func serviceCaller() (uint32, error) {
 	if os.Geteuid() != 0 {
-		return 0, errors.New("changing service networking requires root or an authorized sudo rule")
+		return 0, errors.New("accessing service networking requires root or an authorized sudo rule")
 	}
 	if uid := os.Getuid(); uid != 0 {
 		return uint32(uid), nil
@@ -122,7 +122,7 @@ func Attach(ctx context.Context, log io.Writer, service, bridge string, requeste
 		if caller != 0 {
 			return ServiceNetwork{}, errors.New("service registration requires the administrator root entry point")
 		}
-		if err := requested.validate(service); err != nil {
+		if err := requested.validate(service, false); err != nil {
 			return ServiceNetwork{}, err
 		}
 	}
@@ -131,14 +131,14 @@ func Attach(ctx context.Context, log io.Writer, service, bridge string, requeste
 		return ServiceNetwork{}, err
 	}
 	defer store.close()
-	result, err := store.attach(ctx, serviceCommands{log: log}, caller, service, bridge, requested)
+	result, err := store.attach(ctx, serviceCommands{log: log}, caller, service, bridge, requested, "")
 	if err != nil {
 		return ServiceNetwork{}, fmt.Errorf("attach service %q: %w", service, err)
 	}
 	return result, nil
 }
 
-func (store *serviceStore) attach(ctx context.Context, commands serviceCommands, caller uint32, service, bridge string, requested *Registration) (_ ServiceNetwork, resultErr error) {
+func (store *serviceStore) attach(ctx context.Context, commands serviceCommands, caller uint32, service, bridge string, requested *Registration, createdPodID string) (_ ServiceNetwork, resultErr error) {
 	entry, registered := store.entries[service]
 	if !registered {
 		if requested == nil {
@@ -148,6 +148,9 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 	} else if requested != nil {
 		candidate := *requested
 		candidate.BridgeName = entry.BridgeName
+		if !candidate.IPv4.IsValid() {
+			candidate.IPv4 = entry.IPv4
+		}
 		if candidate != entry {
 			return ServiceNetwork{}, errors.New("registration differs from the existing entry")
 		}
@@ -167,6 +170,11 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 	if err != nil {
 		return ServiceNetwork{}, err
 	}
+	if createdPodID != "" {
+		if err := authorizePodCreation(caller, host); err != nil {
+			return ServiceNetwork{}, err
+		}
+	}
 	if !registered && !host.Primary {
 		entry.BridgeName = host.Bridge
 	}
@@ -182,17 +190,9 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 			return ServiceNetwork{}, fmt.Errorf("log DNS diagnostic: %w", err)
 		}
 	}
-	if err := checkRegistrationConflict(store.entries, service, entry); err != nil {
+	entry, err = store.resolveServiceIPv4(service, entry, host)
+	if err != nil {
 		return ServiceNetwork{}, err
-	}
-	for name, other := range store.attachments {
-		if name == service && other.Registration != entry || name != service &&
-			(other.Registration.IPv4 == entry.IPv4 || entry.sameTarget(other.Registration)) {
-			return ServiceNetwork{}, fmt.Errorf("registration conflicts with the runtime record for %q", name)
-		}
-	}
-	if !usableContainerIPv4(host, entry.IPv4) {
-		return ServiceNetwork{}, fmt.Errorf("IPv4 address %s is not available for a service in %s", entry.IPv4, host.Subnet)
 	}
 	if err := check(ctx, host, commands.host); err != nil {
 		return ServiceNetwork{}, err
@@ -207,6 +207,9 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 	endpoint, err := client.inspectEndpoint(ctx, entry)
 	if err != nil {
 		return ServiceNetwork{}, err
+	}
+	if createdPodID != "" && endpoint.PodID != createdPodID {
+		return ServiceNetwork{}, fmt.Errorf("pod %q changed before attach", entry.PodName)
 	}
 	container := endpoint.Container
 	if !container.readyForAttach() {
@@ -319,10 +322,6 @@ func (store *serviceStore) attach(ctx context.Context, commands serviceCommands,
 	return result, nil
 }
 
-func usableContainerIPv4(host config.HostNetwork, addr netip.Addr) bool {
-	return host.Subnet.Contains(addr) && addr != host.Subnet.Addr() && addr != host.Gateway.Addr() && host.Subnet.Contains(addr.Next())
-}
-
 func (store *serviceStore) vethName(prefix string, links []link) (string, error) {
 	used := make(map[string]bool, len(links)+len(store.attachments))
 	for _, iface := range links {
@@ -392,6 +391,11 @@ func Detach(ctx context.Context, log io.Writer, service, bridge string, remove b
 		return ServiceNetwork{}, err
 	}
 	defer store.close()
+	if remove {
+		if err := store.checkPendingDNAT(); err != nil {
+			return ServiceNetwork{}, err
+		}
+	}
 	result, err := store.detach(ctx, serviceCommands{log: log}, caller, service, bridge, remove)
 	if err != nil {
 		return ServiceNetwork{}, fmt.Errorf("detach service %q: %w", service, err)

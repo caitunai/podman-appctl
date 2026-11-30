@@ -15,7 +15,12 @@ func Execute() error {
 			return command.Help()
 		},
 	}
-	root.AddCommand(newConfigCommand(), newInitCommand(), newInstallCommand(), newCheckCommand(), newAttachCommand(), newDetachCommand(), newDNATCommand(), newRemoveCommand(), newStatusCommand(network.ReadStatus))
+	root.AddCommand(
+		newConfigCommand(), newInitCommand(), newInstallCommand(), newCheckCommand(),
+		newAttachCommand(), newDetachCommand(), newPodCommand(), newRemoveCommand(),
+		newStatusCommand(network.ReadStatus), newIPCommand(network.ReadServiceIP), newInventoryCommand(),
+		newListCommand("snat", "List bridge outbound IPv4 SNAT rules as JSON", network.ListSNAT), newDNATCommand(),
+	)
 
 	return root.Execute()
 }

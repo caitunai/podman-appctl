@@ -3,6 +3,7 @@ package network
 import (
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,9 +14,12 @@ import (
 )
 
 const (
-	dnatFile    = "dnat.toml"
-	dnatVersion = 1
+	dnatFile        = "dnat.toml"
+	dnatPendingFile = "dnat.pending.toml"
+	dnatVersion     = 1
 )
+
+var errDNATPending = errors.New("DNAT batch is pending: retry the original appnet dnat apply command or run appnet init")
 
 func (forward *DNATForward) validate() error {
 	if err := forward.key().validate(); err != nil {
@@ -36,15 +40,34 @@ func (forward *DNATForward) validate() error {
 }
 
 func (store *serviceStore) loadForwards() (map[forwardPort]DNATForward, error) {
-	data, err := readServiceFile(store.registryRoot, dnatFile)
+	return store.loadDNATFile(dnatFile)
+}
+
+func (store *serviceStore) loadDNATFile(name string) (map[forwardPort]DNATForward, error) {
+	data, err := readServiceFile(store.registryRoot, name)
 	if err != nil {
 		return nil, err
 	}
 	forwards, err := decodeForwards(data)
 	if err != nil {
-		return nil, fmt.Errorf("read DNAT registry: %w", err)
+		return nil, fmt.Errorf("read %s: %w", name, err)
 	}
 	return forwards, nil
+}
+
+func (store *serviceStore) checkPendingDNAT() error {
+	if store.registryRoot == nil {
+		return nil
+	}
+	_, err := store.registryRoot.Lstat(dnatPendingFile)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("inspect pending DNAT batch: %w", err)
+	default:
+		return errDNATPending
+	}
 }
 
 func decodeForwards(data []byte) (map[forwardPort]DNATForward, error) {
@@ -101,6 +124,10 @@ func decodeForwards(data []byte) (map[forwardPort]DNATForward, error) {
 }
 
 func (store *serviceStore) saveForwards(forwards map[forwardPort]DNATForward) error {
+	return store.saveDNATFile(dnatFile, forwards)
+}
+
+func (store *serviceStore) saveDNATFile(name string, forwards map[forwardPort]DNATForward) error {
 	values := make(map[string]map[string]any, len(forwards))
 	for port, forward := range forwards {
 		fields := map[string]any{"service": forward.Service, "container_port": forward.ContainerPort}
@@ -117,8 +144,8 @@ func (store *serviceStore) saveForwards(forwards map[forwardPort]DNATForward) er
 	if err != nil {
 		return fmt.Errorf("encode DNAT registry: %w", err)
 	}
-	if err := atomicfile.Write(store.registryRoot, dnatFile, data, 0o600, true); err != nil {
-		return fmt.Errorf("write DNAT registry: %w", err)
+	if err := atomicfile.Write(store.registryRoot, name, data, 0o600, name == dnatFile); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
 	}
 	return nil
 }

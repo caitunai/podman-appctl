@@ -122,7 +122,7 @@ func generate(path string, mode Mode, defaults hostSettings) (result Result, res
 			}
 			if previous, err := decodeHostConfig(bytes.NewReader(original), path); err == nil {
 				bridges = previous.Bridges
-				if len(bridges) != 0 || previous.Host.BridgeDisabled {
+				if len(bridges) != 0 || previous.Host.BridgeDisabled || previous.Host.OwnerUID != 0 {
 					defaults, gateway = previous.Host, previous.Host.Gateway
 				}
 			}
@@ -369,6 +369,9 @@ func renderTemplate(defaults hostSettings) ([]byte, []string) {
 			}
 		}
 		rendered.WriteString(line)
+		if line == "[host]\n" && defaults.OwnerUID != 0 {
+			fmt.Fprintf(&rendered, "owner_uid = %d\n", defaults.OwnerUID)
+		}
 	}
 	return rendered.Bytes(), missing
 }

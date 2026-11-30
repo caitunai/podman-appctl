@@ -36,3 +36,32 @@ func TestBridgeRemovalSelectsOnlyItsServices(t *testing.T) {
 		t.Fatal("bridgeServices accepted an attachment on a different bridge than its registration")
 	}
 }
+
+func TestBridgeRemovalRejectsServicesOwnedByOtherUsers(t *testing.T) {
+	const owner = 1000
+	target := config.HostNetwork{Bridge: "br-backend", OwnerUID: owner}
+	networks := config.HostNetworks{target}
+	store := serviceStore{
+		entries: map[string]Registration{
+			"own": {BridgeName: target.Bridge, OwnerUID: owner},
+		},
+		attachments: map[string]attachment{
+			"foreign": {Bridge: target.Bridge, Registration: Registration{OwnerUID: 1001}},
+		},
+	}
+	if _, err := store.bridgeRemovalServices(owner, target, networks); err == nil {
+		t.Fatal("bridge removal accepted another user's runtime attachment")
+	}
+	if services, err := store.bridgeRemovalServices(0, target, networks); err != nil || !slices.Equal(services, []string{"foreign", "own"}) {
+		t.Fatalf("administrator bridge removal = %v, %v", services, err)
+	}
+	delete(store.attachments, "foreign")
+	store.entries["foreign"] = Registration{BridgeName: target.Bridge, OwnerUID: 1001}
+	if _, err := store.bridgeRemovalServices(owner, target, networks); err == nil {
+		t.Fatal("bridge removal accepted another user's inactive registration")
+	}
+	delete(store.entries, "foreign")
+	if services, err := store.bridgeRemovalServices(owner, target, networks); err != nil || !slices.Equal(services, []string{"own"}) {
+		t.Fatalf("owner bridge removal = %v, %v", services, err)
+	}
+}

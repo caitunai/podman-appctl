@@ -106,26 +106,26 @@ func (table statusNFTTable) ruleStatus(expected []nftChain) string {
 	return "installed"
 }
 
-func (q *statusQuery) collectSNAT(networks config.HostNetworks, table statusNFTTable) {
+func snatStatus(networks config.HostNetworks, table statusNFTTable) (string, []SNATEntry, error) {
 	chains, err := snatChains(networks)
-	if err != nil {
-		q.issue("snat_plan", "", err)
-		return
+	state := "unknown"
+	if err == nil {
+		state = table.status(chains)
 	}
-	q.report.Host.SNAT = table.status(chains)
-	for index := range q.report.Bridges {
-		chain := chains[0]
-		chain.rules = chain.rules[index : index+1]
-		q.report.Bridges[index].SNAT = table.ruleStatus([]nftChain{chain})
+	entries := make([]SNATEntry, 0, len(networks))
+	for index, host := range networks {
+		entry := SNATEntry{Bridge: host.Bridge, Subnet: host.Subnet, LANInterface: host.LANInterface, LANAddress: host.LANAddress, State: "unknown"}
+		if err == nil {
+			chain := chains[0]
+			chain.rules = chain.rules[index : index+1]
+			entry.State = table.ruleStatus([]nftChain{chain})
+		}
+		entries = append(entries, entry)
 	}
+	return state, entries, err
 }
 
-func (q *statusQuery) collectDNAT(ctx context.Context, store *serviceStore, services []string, all bool, networks config.HostNetworks, state hostState, hostKnown bool, table statusNFTTable) {
-	forwards, err := store.loadForwards()
-	if err != nil {
-		q.issue("dnat_registry", "", err)
-		return
-	}
+func (q *statusQuery) collectDNAT(ctx context.Context, entries map[string]Registration, forwards map[forwardPort]DNATForward, services []string, all bool, networks config.HostNetworks, state hostState, hostKnown bool, table statusNFTTable) {
 	if len(forwards) == 0 {
 		q.report.Host.DNAT = table.status(nil)
 		return
@@ -134,6 +134,7 @@ func (q *statusQuery) collectDNAT(ctx context.Context, store *serviceStore, serv
 	var active map[string]net.Interface
 	var activeErr error
 	if hostKnown {
+		var err error
 		physical, err = physicalInterfaces()
 		if err == nil {
 			active, activeErr = activeDNATBridges(state, networks)
@@ -147,7 +148,7 @@ func (q *statusQuery) collectDNAT(ctx context.Context, store *serviceStore, serv
 		}
 	}
 	if hostKnown && activeErr == nil {
-		plan, err := buildDNAT(networks, active, store.entries, forwards, physical)
+		plan, err := buildDNAT(networks, active, entries, forwards, physical)
 		if err != nil {
 			q.issue("dnat_plan", "", err)
 		} else {
@@ -167,14 +168,16 @@ func (q *statusQuery) collectDNAT(ctx context.Context, store *serviceStore, serv
 		if !all && !slices.Contains(services, forward.Service) {
 			continue
 		}
-		entry := store.entries[forward.Service]
+		entry := entries[forward.Service]
 		mapping := StatusDNAT{
-			Service: forward.Service, Protocol: forward.Protocol, HostPort: forward.HostPort, ContainerPort: forward.ContainerPort,
-			ExcludeInterfaces: append([]string{}, forward.ExcludeInterfaces...), TargetIPv4: entry.IPv4, State: "unknown",
+			DNATEntry: DNATEntry{
+				Service: forward.Service, Protocol: forward.Protocol, HostPort: forward.HostPort, ContainerPort: forward.ContainerPort,
+				ExcludeInterfaces: append([]string{}, forward.ExcludeInterfaces...), TargetIPv4: entry.IPv4, State: "unknown",
+			},
 			TargetListener: statusTargetListener(forward, entry.IPv4, listeners[forward.Service]),
 		}
 		if hostKnown {
-			plan, err := buildDNAT(networks, active, store.entries, map[forwardPort]DNATForward{key: forward}, physical)
+			plan, err := buildDNAT(networks, active, entries, map[forwardPort]DNATForward{key: forward}, physical)
 			switch {
 			case err != nil:
 				q.issue("dnat_mapping", key.String(), err)

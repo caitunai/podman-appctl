@@ -6,6 +6,8 @@ Maintain a `compose.yml` for each application, deploy only what has changed, and
 
 Designed for self-hosted applications, single-server deployments, and CI/CD workflows where Kubernetes would add unnecessary complexity.
 
+For installing and operating the Appnet networking tool with rootless Podman pods, see the [Appnet operations guide](OPERATIONS.md).
+
 ![Version](https://img.shields.io/badge/appctl-4.2-blue)
 ![Python](https://img.shields.io/badge/Python-3.9%2B-blue)
 ![Podman](https://img.shields.io/badge/Podman-5.4%20default-purple)
@@ -234,14 +236,15 @@ For multi-service projects, define an explicit shared Compose network if service
 ## Commands
 
 ```text
-appctl deploy APP [--pull] [--force] [--env-file FILE]
+appctl deploy APP [--pull] [--force] [--env-file FILE] [--pod NAME | --managed-pod NAME] [--bridge NAME] [--ipv4 ADDRESS]
 appctl start APP [SERVICE]
 appctl stop APP [SERVICE]
 appctl restart APP [SERVICE]
-appctl remove APP [SERVICE] [--volumes] [--networks]
+appctl remove APP [SERVICE] [--volumes] [--networks] [--pod]
 appctl list [APP [SERVICE]]
 appctl ps [APP [SERVICE]]
-appctl status APP [SERVICE]
+appctl status APP [SERVICE] [--view runtime|network]
+appctl appnet-status [SERVICE | --project PROJECT]
 appctl stats APP [SERVICE] [--no-stream] [--interval SECONDS | --processes]
 appctl inspect APP [SERVICE] [--env-file FILE]
 appctl logs APP [SERVICE] [-n N] [-f] [--since TIME] [--source journald|podman]
@@ -256,12 +259,17 @@ appctl --version
 | `deploy` | Read Compose, generate and validate Quadlets, resolve images, and apply incremental changes to the project. |
 | `deploy --pull` | Check the registry even when an image is cached locally. Only restart services if other deployment conditions require it. |
 | `deploy --force` | Start or restart every desired service, even if its deployment fingerprint is unchanged. |
+| `deploy --pod NAME` | Join an existing rootless Podman pod. Overrides the Compose `x-appctl-pod` setting. |
+| `deploy --managed-pod NAME` | Join an existing pod or create a project-owned Appnet pod when the name is absent. |
+| `deploy --bridge NAME` | Use an Appnet bridge for registered standalone containers, or verify the bridge of the selected Appnet pod. |
 | `start` | Start already-deployed services using installed Quadlet definitions. |
 | `stop` | Temporarily stop already-deployed services without deleting deployment definitions or application data. |
 | `restart` | Restart already-deployed services using installed definitions. |
 | `remove` | Stop and uninstall deployed services. Keep named volumes and networks by default. |
 | `list`, `ps` | List deployed services and their runtime states across all projects or for the selected project or service. |
 | `status` | Show systemd and container state, images, deployment times, and uptime. |
+| `status --network` | Show network attachments, addresses, bridge DNS and port mappings for the selected project or service. |
+| `appnet-status` | Show Appnet networking status as JSON through sudo. |
 | `stats` | Stream Podman resource usage or list individual processes for deployed containers. |
 | `inspect` | Show ports and mounts declared in the current Compose file for a project or one service. |
 | `logs` | Show or follow container output from a deployed project or one service, using journald or Podman. |
@@ -281,6 +289,47 @@ appctl stats myapp --no-stream
 appctl history myapp --limit 50
 appctl gc
 ```
+
+### Deploy into a Podman pod or Appnet bridge
+
+```sh
+appctl deploy myapp --pod backend
+appctl deploy myapp --bridge br-app
+appctl appnet-status
+appctl appnet-status --project myapp
+appctl appnet-status backend-network
+```
+
+Put `x-appctl-pod: backend` on its own line at the top level of `compose.yml` to apply the same pod to every service on each deploy. Use a literal Podman pod name, optionally quoted. A command-line `--pod` takes precedence. Keep passing a CLI-only selection on later deploys. Start and restart use the installed selection.
+
+The deployment account must own the selected pod. For an ordinary shared-network pod, configure port publishing on the pod itself. For an existing Appnet pod, the pod operator prepares the registered, attached infra container before appctl starts its members. Each member shares the pod's fixed IPv4 and has its own application listening ports.
+
+```sh
+appctl deploy myapp --managed-pod backend --bridge br-app
+appctl status myapp
+appctl remove myapp --pod
+```
+
+`--managed-pod` joins an existing Podman pod of the given name. For an existing Pod, keep passing its name on deploy or set `x-appctl-pod` in Compose. To create a missing Pod, supply `--bridge`. Appnet allocates a free IPv4 on that bridge unless you request a specific address with `--ipv4 ADDRESS`. appctl records the address returned by Appnet and uses it to verify the Pod on subsequent starts. A newly created Pod belongs to the project and its member units depend on a generated systemd user unit for the infra container. Later deployments reuse that selection. `status` displays the Pod and whether appctl created it. Use `remove APP --pod` to remove the project services and their project-created Pod. Pod creation and removal require explicit Appnet authorization. [Managed Pod setup](OPERATIONS.md#项目托管-pod)
+
+For standalone Appnet containers, the administrator prepares the bridge and registers the container name, project and deployment UID using `appnet attach`. Both `attach --container-name` and `attach --pod-name` accept an optional `--ipv4`. Appnet saves the allocated or requested address at first registration. Later `attach SERVICE` calls reuse it. To move a standalone service to or from Appnet, remove the deployed unit first, prepare the registration if needed, and redeploy.
+
+The systemd startup hooks use `appnet ip <registration>` to verify the live Pod or standalone container. After a Pod member starts, the hook also checks `appnet ip <registration> --member <container-name>` against the member's actual container ID and the Pod IPv4. Deployments with published ports read `appnet dnat list` to check host-port ownership. Install an Appnet version with these commands and authorize the relevant queries in sudoers before redeploying existing Appnet projects.
+
+For either Appnet mode, appctl mounts the bridge's resolver file at `/etc/resolv.conf` read-only and turns Compose `ports` into Appnet DNAT mappings. Use fixed TCP or UDP mappings such as `"18080:80"` or `"15353:53/udp"`. Appnet publishes on physical IPv4 interfaces and supports local access through loopback. Omit Compose networks and DNS overrides for these deployments. Use `appnet-status` to check Appnet mappings and listeners. It forwards the JSON and exit status from Appnet, including partial reports.
+
+See the Linux setup, sudo permissions, verification, and rollback steps. [Appnet deployment with appctl](OPERATIONS.md#使用-appctl-部署)
+
+### Network status
+
+```sh
+appctl status myapp --network
+appctl status myapp web --view network
+```
+
+For ordinary Podman containers and Pods, the view reads Podman network names or network mode, IPv4 addresses and published ports. For Appnet deployments it shows the registered endpoint, bridge, attachment state, observed and fixed IPv4, gateway, SNAT and resolver status. Members of a shared Pod show the Pod's attachment. The DNAT table lists each selected service's appctl-owned port claims, observed rules and target listeners.
+
+Project-wide queries use `sudo -n appnet status --project APP` for project-owned endpoints. Selecting one service or using an external Appnet Pod queries `status REGISTRATION`. A partial Appnet query displays the available rows and returns exit code 1. A successful query may report a detached endpoint or a missing rule.
 
 ### List deployed services
 
@@ -559,7 +608,7 @@ appctl focuses on ordinary long-running, image-based services in a single rootle
 
 - HTTP or application-level readiness checks, automatic rollback of running services, or blue/green deployments. appctl restores changed Quadlet files if live unit validation fails. Deployment verification checks systemd and the expected running container image.
 - Multi-host scheduling, high availability, load balancing, or image building.
-- Arbitrary Compose/Quadlet features, including pods, build/image units, oneshot/template units, custom aliases, dynamic resource specifiers, unrestricted `PodmanArgs`, or `GlobalArgs`.
+- Arbitrary Compose/Quadlet features, including pod creation, build/image units, oneshot/template units, custom aliases, dynamic resource specifiers, unrestricted `PodmanArgs`, or `GlobalArgs`.
 - Recursive configuration-directory hashing, secret-value change tracking, comprehensive host-port conflict auditing, or full detection of external runtime changes.
 - Automatic adoption of existing services, persistent enable/disable commands, or automatic image cleanup.
 

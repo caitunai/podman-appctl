@@ -38,3 +38,29 @@ func TestStatusWritesPartialJSONAndDiagnosticsSeparately(t *testing.T) {
 		t.Fatalf("stdout report = %+v, %v", report, err)
 	}
 }
+
+func TestNATListWritesOnlyJSONToStdout(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	command := newListCommand("list", "List DNAT mappings", func(_ context.Context, log io.Writer) (network.NATList[network.DNATEntry], error) {
+		if _, err := io.WriteString(log, "nft query\n"); err != nil {
+			t.Fatal(err)
+		}
+		return network.NATList[network.DNATEntry]{
+			Version: 1, Complete: true, State: "ready",
+			Items: []network.DNATEntry{{Service: "web", Protocol: "tcp", HostPort: 18000, ContainerPort: 8000, State: "installed"}},
+		}, nil
+	})
+	command.SetArgs([]string{})
+	command.SetOut(&stdout)
+	command.SetErr(&stderr)
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var result network.NATList[network.DNATEntry]
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil || result.Version != 1 || !result.Complete || len(result.Items) != 1 || result.Items[0].HostPort != 18000 {
+		t.Fatalf("stdout result = %+v, %v", result, err)
+	}
+	if stderr.String() != "nft query\n" || strings.Count(stdout.String(), "\n") != 1 || strings.Contains(stdout.String(), "target_listener") {
+		t.Fatalf("stdout = %q, stderr = %q", stdout.String(), stderr.String())
+	}
+}

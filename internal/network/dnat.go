@@ -15,6 +15,21 @@ type DNATForward struct {
 	ExcludeInterfaces []string
 }
 
+// DNATBatch adds mappings and withdraws mappings that match the supplied old values.
+// A port in both lists is replaced with the new value.
+type DNATBatch struct {
+	Add    []DNATForward
+	Remove []DNATForward
+}
+
+// DNATBatchResult counts changes to the persistent registry.
+type DNATBatchResult struct {
+	Version int `json:"version"`
+	Added   int `json:"added"`
+	Updated int `json:"updated"`
+	Removed int `json:"removed"`
+}
+
 type forwardPort struct {
 	protocol string
 	port     uint16

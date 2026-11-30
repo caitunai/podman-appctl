@@ -124,19 +124,27 @@ func (network *pinnedNetwork) alive() error {
 }
 
 func (network *pinnedNetwork) confirm(pid int) error {
+	matches, err := network.matchesProcess(pid)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return errors.New("container changed its network namespace")
+	}
+	return network.alive()
+}
+
+func (network *pinnedNetwork) matchesProcess(pid int) (bool, error) {
 	file, err := os.Open(fmt.Sprintf("/proc/%d/ns/net", pid))
 	if err != nil {
-		return fmt.Errorf("reopen container network namespace: %w", err)
+		return false, fmt.Errorf("open network namespace for process %d: %w", pid, err)
 	}
 	defer func() { _ = file.Close() }()
 	current, err := identifyNamespace(int(file.Fd()))
 	if err != nil {
-		return err
+		return false, err
 	}
-	if current != network.id {
-		return errors.New("container changed its network namespace during attach")
-	}
-	return network.alive()
+	return current == network.id, nil
 }
 
 func (network *pinnedNetwork) close() {

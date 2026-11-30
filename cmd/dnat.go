@@ -1,7 +1,11 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -17,8 +21,69 @@ func newDNATCommand() *cobra.Command {
 			return command.Help()
 		},
 	}
-	command.AddCommand(newDNATAddCommand(), newDNATRemoveCommand())
+	command.AddCommand(
+		newDNATAddCommand(),
+		newDNATRemoveCommand(),
+		newDNATApplyCommand(network.ApplyDNATBatch),
+		newListCommand("list", "List registered inbound IPv4 mappings as JSON", network.ListDNAT),
+	)
 	return command
+}
+
+func newDNATApplyCommand(apply func(context.Context, io.Writer, network.DNATBatch) (network.DNATBatchResult, error)) *cobra.Command {
+	var additions, removals []string
+	command := &cobra.Command{
+		Use:          "apply",
+		Short:        "Apply a batch of changes to registered IPv4 port mappings",
+		Example:      "  appnet dnat apply --add web:tcp:18080:80 --add dns:udp:15353:53",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(command *cobra.Command, _ []string) error {
+			add, err := parseDNATForwards("--add", additions)
+			if err != nil {
+				return err
+			}
+			remove, err := parseDNATForwards("--remove", removals)
+			if err != nil {
+				return err
+			}
+			result, err := apply(command.Context(), command.ErrOrStderr(), network.DNATBatch{Add: add, Remove: remove})
+			if err != nil {
+				return err
+			}
+			return writeJSONResult(command.OutOrStdout(), "DNAT batch", result, nil)
+		},
+	}
+	const mapping = "SERVICE:PROTOCOL:HOST_PORT:CONTAINER_PORT[:EXCLUDED_IFACE...]"
+	command.Flags().StringArrayVar(&additions, "add", nil, "Add or replace "+mapping+" (repeatable)")
+	command.Flags().StringArrayVar(&removals, "remove", nil, "Withdraw the matching "+mapping+" (repeatable)")
+	return command
+}
+
+func parseDNATForwards(flag string, values []string) ([]network.DNATForward, error) {
+	forwards := make([]network.DNATForward, 0, len(values))
+	for _, value := range values {
+		fields := strings.Split(value, ":")
+		if len(fields) < 4 {
+			return nil, fmt.Errorf("%s %q: expected SERVICE:PROTOCOL:HOST_PORT:CONTAINER_PORT[:EXCLUDED_IFACE...]", flag, value)
+		}
+		host, hostErr := strconv.ParseUint(fields[2], 10, 16)
+		container, containerErr := strconv.ParseUint(fields[3], 10, 16)
+		if hostErr != nil || containerErr != nil || host == 0 || container == 0 {
+			return nil, fmt.Errorf("%s %q: host and container ports must be between 1 and 65535", flag, value)
+		}
+		forward := network.DNATForward{
+			Service:       fields[0],
+			Protocol:      fields[1],
+			HostPort:      uint16(host),
+			ContainerPort: uint16(container),
+		}
+		if len(fields) > 4 {
+			forward.ExcludeInterfaces = fields[4:]
+		}
+		forwards = append(forwards, forward)
+	}
+	return forwards, nil
 }
 
 func newDNATAddCommand() *cobra.Command {

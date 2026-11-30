@@ -42,12 +42,15 @@ func AddDNAT(ctx context.Context, log io.Writer, forward DNATForward) error {
 		return err
 	}
 	defer store.close()
+	if err := store.checkPendingDNAT(); err != nil {
+		return err
+	}
 	forwards, err := store.loadForwards()
 	if err != nil {
 		return err
 	}
 	previous, exists := forwards[forward.key()]
-	if exists && (previous.Service != forward.Service || previous.ContainerPort != forward.ContainerPort || !slices.Equal(previous.ExcludeInterfaces, forward.ExcludeInterfaces)) {
+	if exists && !sameDNATForward(previous, forward) {
 		return fmt.Errorf("host port %s is already registered, remove the existing DNAT mapping first", forward.key())
 	}
 	networks, err := config.LoadNetworks()
@@ -103,6 +106,9 @@ func RemoveDNAT(ctx context.Context, log io.Writer, protocol string, port uint16
 		return err
 	}
 	defer store.close()
+	if err := store.checkPendingDNAT(); err != nil {
+		return err
+	}
 	forwards, err := store.loadForwards()
 	if err != nil {
 		return err
@@ -135,6 +141,23 @@ func (store *serviceStore) initializeDNAT(ctx context.Context, networks config.H
 	if err != nil {
 		return err
 	}
+	pending, err := store.loadDNATFile(dnatPendingFile)
+	if err != nil {
+		return err
+	}
+	if pending != nil {
+		var additions []DNATForward
+		for port, forward := range pending {
+			if previous, exists := forwards[port]; !exists || !sameDNATForward(previous, forward) {
+				additions = append(additions, forward)
+			}
+		}
+		plan, err := resolveDNATUpdate(ctx, run, networks, store.entries, pending, additions)
+		if err != nil {
+			return fmt.Errorf("resolve pending DNAT batch: %w", err)
+		}
+		return store.finishDNATBatch(ctx, run, plan)
+	}
 	plan, err := resolveDNAT(ctx, run, networks, store.entries, forwards)
 	if err != nil {
 		return err
@@ -142,7 +165,7 @@ func (store *serviceStore) initializeDNAT(ctx context.Context, networks config.H
 	return store.applyDNAT(ctx, run, plan)
 }
 
-func resolveDNAT(ctx context.Context, run commandRunner, networks config.HostNetworks, entries map[string]Registration, forwards map[forwardPort]DNATForward) (dnatPlan, error) {
+func resolveDNAT(ctx context.Context, run commandRunner, networks config.HostNetworks, entries map[string]Registration, forwards map[forwardPort]DNATForward, requiredBridges ...string) (dnatPlan, error) {
 	if len(forwards) == 0 {
 		return dnatPlan{}, nil
 	}
@@ -157,6 +180,11 @@ func resolveDNAT(ctx context.Context, run commandRunner, networks config.HostNet
 	active, err := activeDNATBridges(state, networks)
 	if err != nil {
 		return dnatPlan{}, err
+	}
+	for _, bridge := range requiredBridges {
+		if _, ready := active[bridge]; !ready {
+			return dnatPlan{}, fmt.Errorf("bridge %q is not ready for DNAT", bridge)
+		}
 	}
 	return buildDNAT(networks, active, entries, forwards, interfaces)
 }

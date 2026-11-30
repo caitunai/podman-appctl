@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -20,11 +21,12 @@ type inspectedPod struct {
 
 type podMember struct {
 	ID    string
+	Name  string
 	State string
 }
 
 func (client podmanClient) inspectPod(ctx context.Context, selector string) (inspectedPod, error) {
-	const format = `{{.ID}} {{.Name}} {{if .InfraContainerID}}{{.InfraContainerID}}{{else}}-{{end}} {{.State}}{{range .SharedNamespaces}} {{.}}{{end}}{{range .Containers}}{{printf "\n%s %s" .ID .State}}{{end}}`
+	const format = `{{.ID}} {{.Name}} {{if .InfraContainerID}}{{.InfraContainerID}}{{else}}-{{end}} {{.State}}{{range .SharedNamespaces}} {{.}}{{end}}{{range .Containers}}{{printf "\n%s %s %s" .ID .Name .State}}{{end}}`
 	data, err := client.run(ctx, "pod", "inspect", "--format", format, "--", selector)
 	if err != nil {
 		return inspectedPod{}, err
@@ -47,12 +49,44 @@ func parseInspectedPod(data []byte, selector string) (inspectedPod, error) {
 	}
 	for line := range strings.Lines(members) {
 		fields := strings.Fields(line)
-		if len(fields) != 2 || !containerID.MatchString(fields[0]) || fields[0] == pod.ID {
+		if len(fields) != 3 || !containerID.MatchString(fields[0]) || fields[0] == pod.ID {
 			return inspectedPod{}, fmt.Errorf("invalid Podman member inspection result for pod %q", selector)
 		}
-		pod.Members = append(pod.Members, podMember{ID: fields[0], State: fields[1]})
+		pod.Members = append(pod.Members, podMember{ID: fields[0], Name: fields[1], State: strings.ToLower(fields[2])})
 	}
 	return pod, nil
+}
+
+func (pod inspectedPod) requireRemovableMembers() error {
+	var blocking []string
+	for _, member := range pod.Members {
+		if member.ID == pod.InfraID {
+			continue
+		}
+		switch member.State {
+		case "configured", "created", podmanStateInitialized, "exited", "stopped", "dead":
+			continue
+		}
+		blocking = append(blocking, fmt.Sprintf("%s (%s, %s)", member.Name, member.ID, member.State))
+	}
+	if len(blocking) == 0 {
+		return nil
+	}
+	slices.Sort(blocking)
+	return fmt.Errorf("stop or finish these containers before removing pod %q: %s", pod.Name, strings.Join(blocking, "; "))
+}
+
+func (client podmanClient) removePod(ctx context.Context, id string) error {
+	_, err := client.run(ctx, "pod", "rm", "--ignore", "--", id)
+	if err == nil {
+		return nil
+	}
+	// Podman checks container state again during removal. Report members that started after inspection.
+	pod, found, inspectErr := client.lookupPod(ctx, id)
+	if inspectErr != nil || !found {
+		return errors.Join(err, inspectErr)
+	}
+	return errors.Join(pod.requireRemovableMembers(), err)
 }
 
 func (client podmanClient) lookupPod(ctx context.Context, selector string) (inspectedPod, bool, error) {
@@ -64,6 +98,38 @@ func (client podmanClient) lookupPod(ctx context.Context, selector string) (insp
 	}
 	pod, err := client.inspectPod(ctx, selector)
 	return pod, true, err
+}
+
+func (client podmanClient) lookupPodInfra(ctx context.Context, pod inspectedPod) (inspectedContainer, error) {
+	if !pod.SharesNet || pod.InfraID == "" {
+		return inspectedContainer{}, nil
+	}
+	infra, found, err := client.lookup(ctx, pod.InfraID)
+	if err != nil || !found {
+		return inspectedContainer{}, err
+	}
+	if !infra.Infra || infra.PodID != pod.ID {
+		return inspectedContainer{}, fmt.Errorf("infra container %q does not belong to pod %q", infra.ID, pod.Name)
+	}
+	return infra, nil
+}
+
+func (client podmanClient) memberSharesNetwork(ctx context.Context, podID string, member podMember, namespace *pinnedNetwork) (bool, error) {
+	container, found, err := client.lookup(ctx, member.ID)
+	if err != nil {
+		return false, fmt.Errorf("inspect pod member %q: %w", member.Name, err)
+	}
+	if !found || container.State != member.State || container.PID <= 0 || container.PodID != podID || container.Infra {
+		return false, nil
+	}
+	shared, err := namespace.matchesProcess(container.PID)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check network for pod member %q: %w", member.Name, err)
+	}
+	return shared, nil
 }
 
 func (pod inspectedPod) requireInactiveMembers() error {

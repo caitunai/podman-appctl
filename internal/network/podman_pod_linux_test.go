@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+
+	"github.com/caitunai/appnet/internal/config"
 )
 
 const (
@@ -15,7 +17,8 @@ const (
 
 func TestInspectPodAndInfra(t *testing.T) {
 	const name = "appnet-pod-probe"
-	const running = testPodID + " " + name + " " + testInfraID + " Running ipc net uts\n" + testInfraID + " initialized\n" + testMember + " running\n"
+	const running = testPodID + " " + name + " " + testInfraID + " Running ipc net uts\n" +
+		testInfraID + " probe-infra initialized\n" + testMember + " probe-web running\n"
 	pod, err := parseInspectedPod([]byte(running), name)
 	if err != nil || pod.State != "running" || !pod.SharesNet || pod.InfraID != testInfraID || len(pod.Members) != 2 {
 		t.Fatalf("pod inspection = %+v, %v", pod, err)
@@ -34,6 +37,49 @@ func TestInspectPodAndInfra(t *testing.T) {
 	}
 	if _, err := parseInspectedPod([]byte(running), "different-pod"); err == nil {
 		t.Fatal("accepted an unrelated pod identity")
+	}
+}
+
+func TestPodRemovalReportsAllActiveBusinessContainers(t *testing.T) {
+	pod := inspectedPod{
+		Name:    "probe",
+		InfraID: testInfraID,
+		Members: []podMember{
+			{ID: testInfraID, Name: "probe-infra", State: "running"},
+			{ID: "worker-id", Name: "probe-worker", State: "paused"},
+			{ID: "web-id", Name: "probe-web", State: "running"},
+			{ID: "job-id", Name: "probe-job", State: "exited"},
+		},
+	}
+	const want = `stop or finish these containers before removing pod "probe": probe-web (web-id, running); probe-worker (worker-id, paused)`
+	if err := pod.requireRemovableMembers(); err == nil || err.Error() != want {
+		t.Fatalf("requireRemovableMembers() = %v, want %q", err, want)
+	}
+	pod.Members[1].State = "stopped"
+	pod.Members[2].State = "initialized"
+	if err := pod.requireRemovableMembers(); err != nil {
+		t.Fatalf("inactive business containers or a running infra blocked removal: %v", err)
+	}
+}
+
+func TestAuthorizePodCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		caller, owner uint32
+		allowed       bool
+	}{
+		{name: "administrator on a shared bridge", allowed: true},
+		{name: "administrator on an owned bridge", owner: 1000, allowed: true},
+		{name: "owner", caller: 1000, owner: 1000, allowed: true},
+		{name: "deployment user on a shared bridge", caller: 1000},
+		{name: "different deployment user", caller: 1001, owner: 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := authorizePodCreation(tc.caller, config.HostNetwork{Bridge: "br-app", OwnerUID: tc.owner})
+			if (err == nil) != tc.allowed {
+				t.Fatalf("authorizePodCreation() = %v, want allowed = %t", err, tc.allowed)
+			}
+		})
 	}
 }
 

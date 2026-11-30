@@ -132,6 +132,9 @@ func addBridge(path string, bridge bridgeSettings) (result Result, resultErr err
 
 func renderBridge(bridge bridgeSettings) string {
 	contents := fmt.Sprintf("\n\n[[bridges]]\nbridge = %q\nsubnet = %q\ngateway = %q\n", bridge.Bridge, bridge.Subnet, bridge.Gateway)
+	if bridge.OwnerUID != 0 {
+		contents += fmt.Sprintf("owner_uid = %d\n", bridge.OwnerUID)
+	}
 	if bridge.LANInterface != "" {
 		contents += fmt.Sprintf("lan_interface = %q\nlan_address = %q\n", bridge.LANInterface, bridge.LANAddress)
 	}

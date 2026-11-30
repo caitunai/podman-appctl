@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 
 	"github.com/caitunai/appnet/internal/config"
@@ -58,7 +59,7 @@ func Initialize(ctx context.Context, log io.Writer, bridge string) error {
 	if err := store.initializeDNAT(ctx, networks, run); err != nil {
 		return fmt.Errorf("restore Appnet IPv4 DNAT: %w", err)
 	}
-	if err := store.pruneServiceHosts(); err != nil {
+	if err := store.pruneServiceHosts(netip.Prefix{}); err != nil {
 		return fmt.Errorf("prune stale Appnet records in /etc/hosts: %w", err)
 	}
 	if len(networks) == 0 {

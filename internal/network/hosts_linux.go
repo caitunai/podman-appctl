@@ -103,17 +103,21 @@ func setServiceHost(service string, addr netip.Addr) error {
 }
 
 // The service registry lock also serializes edits to Appnet's hosts records.
-func (store *serviceStore) pruneServiceHosts() error {
+func (store *serviceStore) pruneServiceHosts(subnet netip.Prefix) error {
 	return editHosts(func(contents string) (string, error) {
-		return store.attachedServiceHosts(contents), nil
+		return store.attachedServiceHosts(contents, subnet), nil
 	})
 }
 
-func (store *serviceStore) attachedServiceHosts(contents string) string {
+func (store *serviceStore) attachedServiceHosts(contents string, subnet netip.Prefix) string {
 	var result strings.Builder
 	for line := range strings.Lines(contents) {
 		service, addr := managedServiceHost(line)
-		if service == "" || store.entries[service].IPv4 == addr && store.attachments[service].Registration.IPv4 == addr {
+		entry, registered := store.entries[service]
+		current, recorded := store.attachments[service]
+		// Bridge removal runs after its services have been deleted. Other registrations still own their records.
+		outsideRemoval := subnet.IsValid() && (!subnet.Contains(addr) || registered || recorded)
+		if service == "" || outsideRemoval || entry.IPv4 == addr && current.Registration.IPv4 == addr {
 			result.WriteString(line)
 		}
 	}

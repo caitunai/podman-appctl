@@ -106,7 +106,7 @@ func decodeAttachments(data []byte) (map[string]attachment, error) {
 		return nil, errors.New("invalid empty attachments record")
 	}
 	for service, current := range attachments {
-		if err := current.Registration.validate(service); err != nil {
+		if err := current.Registration.validate(service, true); err != nil {
 			return nil, err
 		}
 		if !hostVethName.MatchString(current.HostInterface) || !containerID.MatchString(current.ContainerID) || current.NetNS.Inode == 0 ||
@@ -241,7 +241,7 @@ func decodeRegistry(data []byte) (map[string]Registration, error) {
 			return nil, fmt.Errorf("invalid IPv4 address for service %q: %w", service, err)
 		}
 		entry := Registration{Project: project, OwnerUID: uint32(uid), ContainerName: container, PodName: pod, BridgeName: bridgeName, IPv4: addr}
-		if err := entry.validate(service); err != nil {
+		if err := entry.validate(service, true); err != nil {
 			return nil, err
 		}
 		if err := checkRegistrationConflict(entries, service, entry); err != nil {

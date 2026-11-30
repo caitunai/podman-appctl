@@ -8,6 +8,8 @@ version = 1
 [host]
 # 宿主机上的 Linux bridge。容器通过 veth 接入，内网网卡作为路由出口。
 bridge = "br-app"
+# 默认仅管理员可删除。需要委托时，由管理员设为部署账户的 UID。
+# owner_uid = 1000
 
 # 宿主机 bridge 和 veth 的接口组。与其他应用的组管理冲突时可调整。
 bridge_group = 1095782478
@@ -29,3 +31,4 @@ lan_address = ""
 
 # 可用 appnet config add-bridge 增加 [[bridges]]，每项填写 bridge、subnet 和 gateway。
 # 额外 bridge 可同时设置 lan_interface 和 lan_address，省略时继承上方的出口设置。
+# 每座额外 bridge 的 owner_uid 单独配置。

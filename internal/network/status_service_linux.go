@@ -13,19 +13,13 @@ import (
 	"github.com/caitunai/appnet/internal/config"
 )
 
-func (q *statusQuery) collectServices(ctx context.Context, store *serviceStore, names []string, networks config.HostNetworks, state hostState, configKnown, hostKnown bool) {
+func (q *statusQuery) collectServices(ctx context.Context, store *serviceStore, names []string, networks config.HostNetworks, links []link, configKnown, hostKnown bool) {
 	if len(names) == 0 {
 		return
 	}
-	hosts, hostsErr := os.ReadFile("/etc/hosts")
+	managed, hostsErr := readManagedServiceHosts()
 	if hostsErr != nil {
 		q.issue("hosts", "", hostsErr)
-	}
-	managed := make(map[string][]netip.Addr)
-	for line := range strings.Lines(string(hosts)) {
-		if name, addr := managedServiceHost(line); name != "" {
-			managed[name] = append(managed[name], addr)
-		}
 	}
 	for _, name := range names {
 		entry := store.entries[name]
@@ -55,10 +49,24 @@ func (q *statusQuery) collectServices(ctx context.Context, store *serviceStore, 
 		if err != nil {
 			q.issue("podman", name, err)
 		} else if recorded && hostKnown {
-			q.collectAttachment(ctx, &service, endpoint, current, state.links)
+			q.collectAttachment(ctx, &service, endpoint, current, links)
 		}
 		q.report.Services = append(q.report.Services, service)
 	}
+}
+
+func readManagedServiceHosts() (map[string][]netip.Addr, error) {
+	hosts, err := os.ReadFile("/etc/hosts")
+	if err != nil {
+		return nil, err
+	}
+	managed := make(map[string][]netip.Addr)
+	for line := range strings.Lines(string(hosts)) {
+		if name, addr := managedServiceHost(line); name != "" {
+			managed[name] = append(managed[name], addr)
+		}
+	}
+	return managed, nil
 }
 
 func statusHosts(service string, target netip.Addr, addresses []netip.Addr, known bool) StatusHosts {
@@ -111,64 +119,32 @@ func (q *statusQuery) statusWorkload(ctx context.Context, entry Registration, re
 	}
 	workload.ID, workload.State, workload.InfraID = pod.ID, pod.State, pod.InfraID
 	for _, member := range pod.Members {
-		workload.Members = append(workload.Members, StatusMember(member))
+		workload.Members = append(workload.Members, StatusMember{ID: member.ID, State: member.State})
 	}
 	slices.SortFunc(workload.Members, func(a, b StatusMember) int { return strings.Compare(a.ID, b.ID) })
-	if !recorded || !pod.SharesNet || pod.InfraID == "" {
+	if !recorded {
 		return workload, inspectedContainer{}, nil
 	}
-	infra, exists, err := client.lookup(ctx, pod.InfraID)
-	if err != nil || !exists {
-		return workload, inspectedContainer{}, err
-	}
-	if !infra.Infra || infra.PodID != pod.ID {
-		return workload, inspectedContainer{}, fmt.Errorf("infra container %q does not belong to pod %q", infra.ID, pod.Name)
-	}
-	return workload, infra, nil
+	infra, err := client.lookupPodInfra(ctx, pod)
+	return workload, infra, err
 }
 
 func (q *statusQuery) collectAttachment(ctx context.Context, service *StatusService, endpoint inspectedContainer, current attachment, links []link) {
-	attachmentState := &service.Attachment
-	host, found := findLink(links, current.HostInterface)
-	if !found || host.LinkInfo.Kind != "veth" || host.Group != strconv.FormatUint(uint64(current.VethGroup), 10) || host.Master != current.Bridge ||
-		service.Bridge != "" && service.Bridge != current.Bridge || endpoint.ID != current.ContainerID || endpoint.PID <= 0 || endpoint.Mode != "none" || current.PodID != "" && endpoint.PodID != current.PodID {
-		attachmentState.State, service.Listeners.State = "stale", "not_applicable"
-		return
-	}
-	namespace, err := pinContainerNetwork(endpoint.PID, service.OwnerUID)
+	state, namespace, err := q.commands.inspectAttachment(ctx, current, endpoint, service.Bridge, links)
+	service.Attachment = state
 	if err != nil {
 		q.issue("attachment", service.Service, err)
+		return
+	}
+	if namespace == nil {
+		service.Listeners.State = "not_applicable"
 		return
 	}
 	defer namespace.close()
-	if namespace.id != current.NetNS {
-		attachmentState.State, service.Listeners.State = "stale", "not_applicable"
+	if !q.serviceListeners {
 		return
 	}
-	output, err := q.commands.ipWithNamespace(ctx, namespace, true, "-j", "-N", "-d", "address", "show")
-	var inside []link
-	if err == nil {
-		err = json.Unmarshal(output, &inside)
-	}
-	if err != nil {
-		q.issue("attachment", service.Service, err)
-		return
-	}
-	if err := namespace.confirm(endpoint.PID); err != nil {
-		q.issue("attachment", service.Service, err)
-		return
-	}
-	peer, found := findLink(inside, containerInterface)
-	attachmentState.IPv4 = statusIPv4(peer)
-	if !found || peer.LinkInfo.Kind != "veth" || host.Peer <= 0 || host.Peer != peer.Index || peer.Peer != host.Index || !hasStatusPrefix(peer, current.CIDR) {
-		attachmentState.State, service.Listeners.State = "stale", "not_applicable"
-		return
-	}
-	attachmentState.State = "attached"
-	if !slices.Contains(host.Flags, "UP") || !slices.Contains(peer.Flags, "UP") {
-		attachmentState.State = "link_down"
-	}
-	output, err = q.commands.withNetwork(ctx, namespace, true, "ss", "-H", "-lntu")
+	output, err := q.commands.withNetwork(ctx, namespace, true, "ss", "-H", "-lntu")
 	if err == nil {
 		err = namespace.confirm(endpoint.PID)
 	}
@@ -178,6 +154,55 @@ func (q *statusQuery) collectAttachment(ctx context.Context, service *StatusServ
 	if err != nil {
 		q.issue("service_listeners", service.Service, err)
 	}
+}
+
+// inspectAttachment returns a pinned namespace only when its veth and registered address are verified.
+func (commands serviceCommands) inspectAttachment(ctx context.Context, current attachment, endpoint inspectedContainer, bridge string, links []link) (_ StatusAttachment, verified *pinnedNetwork, _ error) {
+	state := StatusAttachment{
+		State: "unknown", IPv4: []netip.Addr{},
+		HostInterface: current.HostInterface, ContainerInterface: containerInterface,
+	}
+	host, found := findLink(links, current.HostInterface)
+	if !found || host.LinkInfo.Kind != "veth" || host.Group != strconv.FormatUint(uint64(current.VethGroup), 10) || host.Master != current.Bridge ||
+		bridge != "" && bridge != current.Bridge || endpoint.ID != current.ContainerID || endpoint.PID <= 0 || endpoint.Mode != "none" || current.PodID != "" && endpoint.PodID != current.PodID {
+		state.State = "stale"
+		return state, nil, nil
+	}
+	namespace, err := pinContainerNetwork(endpoint.PID, current.Registration.OwnerUID)
+	if err != nil {
+		return state, nil, err
+	}
+	defer func() {
+		if verified == nil {
+			namespace.close()
+		}
+	}()
+	if namespace.id != current.NetNS {
+		state.State = "stale"
+		return state, nil, nil
+	}
+	output, err := commands.ipWithNamespace(ctx, namespace, true, "-j", "-N", "-d", "address", "show")
+	var inside []link
+	if err == nil {
+		err = json.Unmarshal(output, &inside)
+	}
+	if err != nil {
+		return state, nil, err
+	}
+	if err := namespace.confirm(endpoint.PID); err != nil {
+		return state, nil, err
+	}
+	peer, found := findLink(inside, containerInterface)
+	state.IPv4 = statusIPv4(peer)
+	if !found || peer.LinkInfo.Kind != "veth" || host.Peer <= 0 || host.Peer != peer.Index || peer.Peer != host.Index || !hasStatusPrefix(peer, current.CIDR) {
+		state.State = "stale"
+		return state, nil, nil
+	}
+	state.State = "attached"
+	if !slices.Contains(host.Flags, "UP") || !slices.Contains(peer.Flags, "UP") {
+		state.State = "link_down"
+	}
+	return state, namespace, nil
 }
 
 func hasStatusPrefix(iface link, prefix netip.Prefix) bool {

@@ -20,7 +20,7 @@ import (
 
 // ReadStatus reports live Appnet status without changing its configuration.
 func ReadStatus(ctx context.Context, log io.Writer, filter StatusFilter) (StatusReport, error) {
-	query := statusQuery{report: newStatusReport(), commands: serviceCommands{log: log}}
+	query := statusQuery{report: newStatusReport(), commands: serviceCommands{log: log}, serviceListeners: true}
 	if os.Geteuid() != 0 {
 		return query.fail("authorization", errors.New("reading Appnet status requires root"))
 	}
@@ -38,8 +38,9 @@ func ReadStatus(ctx context.Context, log io.Writer, filter StatusFilter) (Status
 }
 
 type statusQuery struct {
-	report   StatusReport
-	commands serviceCommands
+	report           StatusReport
+	commands         serviceCommands
+	serviceListeners bool
 }
 
 func (q *statusQuery) fail(component string, err error) (StatusReport, error) {
@@ -88,7 +89,14 @@ func (q *statusQuery) collect(ctx context.Context, filter StatusFilter) {
 	tables := q.inspectStatusNFT(ctx, "ip", "appnet_snat", "appnet_dnat")
 	isolation := q.inspectStatusNFT(ctx, "inet", bridgeIsolationTable)
 	if configErr == nil {
-		q.collectSNAT(networks, tables["appnet_snat"])
+		state, rules, err := snatStatus(networks, tables["appnet_snat"])
+		q.report.Host.SNAT = state
+		for index, rule := range rules {
+			q.report.Bridges[index].SNAT = rule.State
+		}
+		if err != nil {
+			q.issue("snat_plan", "", err)
+		}
 		q.report.Host.Isolation = isolation[bridgeIsolationTable].status(bridgeIsolationChains(networks))
 	}
 	if storeErr != nil {
@@ -98,8 +106,16 @@ func (q *statusQuery) collect(ctx context.Context, filter StatusFilter) {
 	if len(services) == 0 && (filter.Service != "" || filter.Project != "") {
 		q.issue("filter", cmp.Or(filter.Service, filter.Project), errors.New("no registered services matched"))
 	}
-	q.collectServices(ctx, store, services, networks, state, configErr == nil, hostErr == nil)
-	q.collectDNAT(ctx, store, services, filter.Service == "" && filter.Project == "", networks, state, hostErr == nil && configErr == nil, tables["appnet_dnat"])
+	q.collectServices(ctx, store, services, networks, state.links, configErr == nil, hostErr == nil)
+	if err := store.checkPendingDNAT(); err != nil {
+		q.issue("dnat_pending", "", err)
+	}
+	forwards, err := store.loadForwards()
+	if err != nil {
+		q.issue("dnat_registry", "", err)
+		return
+	}
+	q.collectDNAT(ctx, store.entries, forwards, services, filter.Service == "" && filter.Project == "", networks, state, hostErr == nil && configErr == nil, tables["appnet_dnat"])
 }
 
 func selectStatusServices(entries map[string]Registration, filter StatusFilter) []string {

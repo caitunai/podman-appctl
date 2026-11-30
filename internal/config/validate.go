@@ -35,6 +35,7 @@ type hostConfig struct {
 
 type bridgeSettings struct {
 	Bridge       string `mapstructure:"bridge"`
+	OwnerUID     int64  `mapstructure:"owner_uid"`
 	Subnet       string `mapstructure:"subnet"`
 	Gateway      string `mapstructure:"gateway"`
 	LANInterface string `mapstructure:"lan_interface"`
@@ -44,6 +45,7 @@ type bridgeSettings struct {
 type hostSettings struct {
 	BridgeDisabled bool   `mapstructure:"bridge_disabled"`
 	Bridge         string `mapstructure:"bridge"`
+	OwnerUID       int64  `mapstructure:"owner_uid"`
 	BridgeGroup    int64  `mapstructure:"bridge_group"`
 	VethGroup      int64  `mapstructure:"veth_group"`
 	VethPrefix     string `mapstructure:"veth_prefix"`
@@ -57,6 +59,7 @@ type hostSettings struct {
 type HostNetwork struct {
 	Primary      bool
 	Bridge       string
+	OwnerUID     uint32
 	BridgeGroup  uint32
 	VethGroup    uint32
 	VethPrefix   string
@@ -205,7 +208,7 @@ func (d hostTOMLDecoder) Decode(data []byte, values map[string]any) error {
 			if _, ok := value.(bool); !ok {
 				return errors.New("host.bridge_disabled must be a boolean")
 			}
-		case "bridge_group", "veth_group":
+		case "bridge_group", "veth_group", "owner_uid":
 			if _, ok := value.(int64); !ok {
 				return fmt.Errorf("host.%s must be an integer", key)
 			}
@@ -238,6 +241,10 @@ func (d hostTOMLDecoder) Decode(data []byte, values map[string]any) error {
 			for key, value := range fields {
 				switch key {
 				case "bridge", "subnet", "gateway":
+				case "owner_uid":
+					if _, ok := value.(int64); !ok {
+						return errors.New("bridges.owner_uid must be an integer")
+					}
 				case "lan_interface", "lan_address":
 					if text, ok := value.(string); !ok || text == "" {
 						return fmt.Errorf("bridges.%s must be a non-empty string", key)
@@ -257,6 +264,9 @@ func (settings hostConfig) networks() (HostNetworks, error) {
 		if settings.Host.Bridge != "" || settings.Host.Subnet != "" || settings.Host.Gateway != "" {
 			return nil, errors.New("host.bridge, host.subnet and host.gateway must be omitted when the default bridge is disabled")
 		}
+		if settings.Host.OwnerUID != 0 {
+			return nil, errors.New("host.owner_uid requires a default bridge")
+		}
 		if _, err := settings.Host.uplink(); err != nil {
 			return nil, err
 		}
@@ -271,6 +281,7 @@ func (settings hostConfig) networks() (HostNetworks, error) {
 	for _, bridge := range settings.Bridges {
 		extra := settings.Host
 		extra.Bridge, extra.Subnet, extra.Gateway = bridge.Bridge, bridge.Subnet, bridge.Gateway
+		extra.OwnerUID = bridge.OwnerUID
 		if bridge.LANInterface != "" || bridge.LANAddress != "" {
 			extra.LANInterface, extra.LANAddress = bridge.LANInterface, bridge.LANAddress
 		}
@@ -318,6 +329,9 @@ func (h hostSettings) network() (HostNetwork, error) {
 	if h.Bridge != "" && h.Bridge == h.LANInterface {
 		issues = append(issues, errors.New("host.bridge and host.lan_interface must differ"))
 	}
+	if h.OwnerUID < 0 || h.OwnerUID >= math.MaxUint32 {
+		issues = append(issues, errors.New("owner_uid must be between 0 and 4294967294"))
+	}
 	if strings.Contains(h.Bridge, "%") {
 		issues = append(issues, errors.New("host.bridge must be a fixed name without '%'"))
 	}
@@ -349,6 +363,7 @@ func (h hostSettings) network() (HostNetwork, error) {
 	}
 	return HostNetwork{
 		Bridge:       h.Bridge,
+		OwnerUID:     uint32(h.OwnerUID),
 		BridgeGroup:  uint32(h.BridgeGroup),
 		VethGroup:    uint32(h.VethGroup),
 		VethPrefix:   h.VethPrefix,

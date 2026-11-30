@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/caitunai/appnet/internal/config"
 )
 
 func TestStatusReadsAnEmptyRegistryWithoutCreatingDirectories(t *testing.T) {
@@ -24,6 +26,31 @@ func TestStatusReadsAnEmptyRegistryWithoutCreatingDirectories(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("stat %s returned %v, want no directory", path, err)
 		}
+	}
+}
+
+func TestSNATListShowsConfiguredRulesMissingFromKernel(t *testing.T) {
+	primary := testHostNetwork()
+	secondary := config.HostNetwork{
+		Bridge: "br-backend", Subnet: netip.MustParsePrefix("10.201.2.0/24"),
+		LANInterface: "eth1", LANAddress: netip.MustParseAddr("192.168.60.20"),
+	}
+	const header = `table ip appnet_snat { comment "Managed by Appnet" `
+	const live = `table ip appnet_snat {
+	comment "Managed by Appnet"
+	chain postrouting {
+		type nat hook postrouting priority 101; policy accept;
+		oifname "ens18" ip saddr 10.201.1.0/24 counter snat to 172.17.37.116
+	}
+}
+`
+	table := statusNFTTable{known: true, present: true, header: header, listing: compactNATTable([]byte(live)), chains: statusNFTChains([]byte(live))}
+	state, items, err := snatStatus(config.HostNetworks{primary, secondary}, table)
+	if err != nil || state != "drifted" || len(items) != 2 || items[0].State != "installed" || items[1].State != "drifted" {
+		t.Fatalf("SNAT state = %q, entries = %+v, error = %v", state, items, err)
+	}
+	if items[1].Bridge != secondary.Bridge || items[1].LANAddress != secondary.LANAddress {
+		t.Fatalf("secondary SNAT entry = %+v", items[1])
 	}
 }
 

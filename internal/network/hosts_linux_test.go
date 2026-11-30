@@ -66,12 +66,17 @@ func TestPruneServiceHosts(t *testing.T) {
 			"interrupted": {Registration: Registration{IPv4: netip.MustParseAddr("10.201.55.22")}},
 		},
 	}
-	if got := store.attachedServiceHosts(contents); got != manual+active {
+	if got := store.attachedServiceHosts(contents, netip.Prefix{}); got != manual+active {
 		t.Errorf("prune with active attachments = %q, want %q", got, manual+active)
 	}
 	clear(store.attachments)
-	if got := store.attachedServiceHosts(contents); got != manual {
+	if got := store.attachedServiceHosts(contents, netip.Prefix{}); got != manual {
 		t.Errorf("prune after boot = %q, want %q", got, manual)
+	}
+	const foreign = "10.201.56.20\tforeign.internal\t# Appnet managed service\n"
+	delete(store.entries, "active")
+	if got := store.attachedServiceHosts(contents+foreign, netip.MustParsePrefix("10.201.55.0/24")); got != manual+stale+foreign {
+		t.Errorf("prune one bridge = %q, want %q", got, manual+stale+foreign)
 	}
 }
 

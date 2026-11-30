@@ -22,17 +22,21 @@ func newAttachCommand() *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(command *cobra.Command, args []string) error {
 			var requested *network.Registration
-			targetSpecified := command.Flags().Changed("container-name") || command.Flags().Changed("pod-name")
-			if targetSpecified || command.Flags().Changed("ipv4") {
-				if !targetSpecified || !command.Flags().Changed("ipv4") {
-					return errors.New("first registration requires --project, --owner-uid, --ipv4 and either --container-name or --pod-name")
+			flags := command.Flags()
+			targetSpecified := flags.Changed("container-name") || flags.Changed("pod-name")
+			if targetSpecified || flags.Changed("project") || flags.Changed("owner-uid") || flags.Changed("ipv4") {
+				if !targetSpecified || !flags.Changed("project") || !flags.Changed("owner-uid") {
+					return errors.New("first registration requires --project, --owner-uid and either --container-name or --pod-name")
 				}
-				ipv4, err := netip.ParseAddr(address)
-				if err != nil {
-					return fmt.Errorf("parse --ipv4: %w", err)
+				registration := entry
+				if flags.Changed("ipv4") {
+					ipv4, err := netip.ParseAddr(address)
+					if err != nil {
+						return fmt.Errorf("parse --ipv4: %w", err)
+					}
+					registration.IPv4 = ipv4
 				}
-				entry.IPv4 = ipv4
-				requested = &entry
+				requested = &registration
 			}
 			result, err := network.Attach(command.Context(), command.ErrOrStderr(), args[0], bridge, requested)
 			if err != nil {
@@ -45,9 +49,8 @@ func newAttachCommand() *cobra.Command {
 	command.Flags().Uint32Var(&entry.OwnerUID, "owner-uid", 0, "Rootless Podman owner UID for first registration")
 	command.Flags().StringVar(&entry.ContainerName, "container-name", "", "Podman container name for first registration")
 	command.Flags().StringVar(&entry.PodName, "pod-name", "", "Podman pod name for first registration")
-	command.Flags().StringVar(&address, "ipv4", "", "Fixed IPv4 address for first registration")
+	command.Flags().StringVar(&address, "ipv4", "", "Fixed IPv4 for first registration (allocated automatically if omitted)")
 	command.Flags().StringVar(&bridge, "bridge", "", "Appnet bridge (default or registered bridge if omitted)")
-	command.MarkFlagsRequiredTogether("project", "owner-uid", "ipv4")
 	command.MarkFlagsMutuallyExclusive("container-name", "pod-name")
 	return command
 }

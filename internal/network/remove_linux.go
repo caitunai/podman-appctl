@@ -2,7 +2,6 @@ package network
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -14,7 +13,17 @@ import (
 
 // RemoveService removes a registered Podman target and its Appnet resources.
 func RemoveService(ctx context.Context, log io.Writer, service string) error {
-	if err := requireRemovalAdministrator(); err != nil {
+	return removeRegisteredService(ctx, log, service, false)
+}
+
+// RemovePod removes a registered Pod with no active business containers.
+func RemovePod(ctx context.Context, log io.Writer, service string) error {
+	return removeRegisteredService(ctx, log, service, true)
+}
+
+func removeRegisteredService(ctx context.Context, log io.Writer, service string, podOnly bool) error {
+	caller, err := serviceCaller()
+	if err != nil {
 		return err
 	}
 	if !serviceName.MatchString(service) {
@@ -25,21 +34,27 @@ func RemoveService(ctx context.Context, log io.Writer, service string) error {
 		return err
 	}
 	defer store.close()
-	if _, registered := store.entries[service]; !registered {
-		if _, recorded := store.attachments[service]; !recorded {
-			return nil
-		}
+	entry, exists := store.removalRegistration(service)
+	if !exists {
+		return nil
+	}
+	if err := authorizeService(caller, service, entry); err != nil {
+		return err
+	}
+	if podOnly && entry.PodName == "" {
+		return fmt.Errorf("service %q is registered as a standalone container", service)
 	}
 	networks, err := config.LoadNetworks()
 	if err != nil {
 		return err
 	}
-	return store.removeServices(ctx, serviceCommands{log: log}, []string{service}, networks)
+	return store.removeServices(ctx, serviceCommands{log: log}, caller, []string{service}, networks)
 }
 
 // RemoveBridge removes a configured bridge and the services that use it.
 func RemoveBridge(ctx context.Context, log io.Writer, bridge string) (config.Result, error) {
-	if err := requireRemovalAdministrator(); err != nil {
+	caller, err := serviceCaller()
+	if err != nil {
 		return config.Result{}, err
 	}
 	store, err := openServiceStore(registryDirectory, runtimeDirectory)
@@ -47,30 +62,46 @@ func RemoveBridge(ctx context.Context, log io.Writer, bridge string) (config.Res
 		return config.Result{}, err
 	}
 	defer store.close()
-	return config.RemoveBridge(bridge, func(target config.HostNetwork, current, remaining config.HostNetworks) error {
-		return store.removeBridge(ctx, serviceCommands{log: log}, target, current, remaining)
+	if err := store.checkPendingDNAT(); err != nil {
+		return config.Result{}, err
+	}
+	return config.RemoveBridge(bridge, caller, func(target config.HostNetwork, current, remaining config.HostNetworks) (func() error, error) {
+		if err := store.checkRegisteredBridges(current); err != nil {
+			return nil, err
+		}
+		services, err := store.bridgeRemovalServices(caller, target, current)
+		if err != nil {
+			return nil, err
+		}
+		return func() error {
+			return store.removeBridge(ctx, serviceCommands{log: log}, caller, target, services, current, remaining)
+		}, nil
 	})
 }
 
-func requireRemovalAdministrator() error {
-	caller, err := serviceCaller()
-	if err != nil {
-		return err
+func (store *serviceStore) removalRegistration(service string) (Registration, bool) {
+	if entry, registered := store.entries[service]; registered {
+		return entry, true
 	}
-	if caller != 0 {
-		return errors.New("removing services or bridges requires the administrator root entry point")
-	}
-	return nil
+	current, recorded := store.attachments[service]
+	return current.Registration, recorded
 }
 
-func (store *serviceStore) removeBridge(ctx context.Context, commands serviceCommands, target config.HostNetwork, current, remaining config.HostNetworks) error {
-	if err := store.checkRegisteredBridges(current); err != nil {
-		return err
-	}
+func (store *serviceStore) bridgeRemovalServices(caller uint32, target config.HostNetwork, current config.HostNetworks) ([]string, error) {
 	services, err := store.bridgeServices(target, current)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	for _, service := range services {
+		entry, _ := store.removalRegistration(service)
+		if err := authorizeService(caller, service, entry); err != nil {
+			return nil, fmt.Errorf("cannot remove bridge %q: %w", target.Bridge, err)
+		}
+	}
+	return services, nil
+}
+
+func (store *serviceStore) removeBridge(ctx context.Context, commands serviceCommands, caller uint32, target config.HostNetwork, services []string, current, remaining config.HostNetworks) error {
 	ports := make(map[string]attachment)
 	for _, service := range services {
 		if attached, ok := store.attachments[service]; ok {
@@ -80,10 +111,10 @@ func (store *serviceStore) removeBridge(ctx context.Context, commands serviceCom
 	if _, err := commands.inspectBridgeRemoval(ctx, target, ports); err != nil {
 		return err
 	}
-	if err := store.removeServices(ctx, commands, services, current); err != nil {
+	if err := store.removeServices(ctx, commands, caller, services, current); err != nil {
 		return err
 	}
-	if err := store.pruneServiceHosts(); err != nil {
+	if err := store.pruneServiceHosts(target.Subnet); err != nil {
 		return err
 	}
 	// The loopback ownership marker must be reconciled while the bridge still exists.
@@ -162,9 +193,12 @@ type serviceRemoval struct {
 	id      string
 }
 
-func (store *serviceStore) removeServices(ctx context.Context, commands serviceCommands, names []string, networks config.HostNetworks) error {
+func (store *serviceStore) removeServices(ctx context.Context, commands serviceCommands, caller uint32, names []string, networks config.HostNetworks) error {
 	if len(names) == 0 {
 		return nil
+	}
+	if err := store.checkPendingDNAT(); err != nil {
+		return err
 	}
 	removals := make([]serviceRemoval, 0, len(names))
 	for _, service := range names {
@@ -172,6 +206,9 @@ func (store *serviceStore) removeServices(ctx context.Context, commands serviceC
 		attached, recorded := store.attachments[service]
 		if !registered {
 			entry = attached.Registration
+		}
+		if err := authorizeService(caller, service, entry); err != nil {
+			return err
 		}
 		if registered && recorded && (!entry.sameTarget(attached.Registration) || entry.IPv4 != attached.Registration.IPv4) {
 			return fmt.Errorf("service %q registry and attachment disagree about the Podman target", service)
@@ -191,14 +228,24 @@ func (store *serviceStore) removeServices(ctx context.Context, commands serviceC
 		removal.id = id
 		removals = append(removals, removal)
 	}
+	// Let Podman recheck pod members before withdrawing DNAT, in case one started after inspection.
+	for _, removal := range removals {
+		if removal.group == "pod" {
+			if err := removal.remove(ctx); err != nil {
+				return fmt.Errorf("remove Podman target for service %q: %w", removal.service, err)
+			}
+		}
+	}
 	if err := store.withdrawServiceForwards(ctx, commands.host, names, networks); err != nil {
 		return err
 	}
 	for _, removal := range removals {
-		if err := removal.remove(ctx); err != nil {
-			return fmt.Errorf("remove Podman target for service %q: %w", removal.service, err)
+		if removal.group != "pod" {
+			if err := removal.remove(ctx); err != nil {
+				return fmt.Errorf("remove Podman target for service %q: %w", removal.service, err)
+			}
 		}
-		if _, err := store.detach(ctx, commands, 0, removal.service, "", true); err != nil {
+		if _, err := store.detach(ctx, commands, caller, removal.service, "", true); err != nil {
 			return fmt.Errorf("clean up service %q after Podman removal: %w", removal.service, err)
 		}
 	}
@@ -238,7 +285,7 @@ func (removal serviceRemoval) targetID(ctx context.Context, attached attachment)
 			if pod.ID != attached.PodID || (pod.InfraID != "" && pod.InfraID != attached.ContainerID) {
 				return "", fmt.Errorf("pod %q does not match the recorded Podman identity", removal.name)
 			}
-			return pod.ID, nil
+			return pod.ID, pod.requireRemovableMembers()
 		}
 		if !pod.SharesNet || pod.InfraID == "" {
 			return "", fmt.Errorf("pod %q does not match the registered Appnet network", removal.name)
@@ -250,7 +297,7 @@ func (removal serviceRemoval) targetID(ctx context.Context, attached attachment)
 		if !infra.Infra || infra.PodID != pod.ID || infra.Mode != "none" {
 			return "", fmt.Errorf("pod %q infra does not match the registered Appnet network", removal.name)
 		}
-		return pod.ID, nil
+		return pod.ID, pod.requireRemovableMembers()
 	}
 	container, found, err := removal.client.lookup(ctx, removal.name)
 	if err == nil && !found && attached.ContainerID != "" {
@@ -279,7 +326,11 @@ func (removal serviceRemoval) targetID(ctx context.Context, attached attachment)
 
 func (removal serviceRemoval) remove(ctx context.Context) error {
 	if removal.id != "" {
-		if _, err := removal.client.run(ctx, removal.group, "rm", "--force", "--", removal.id); err != nil {
+		if removal.group == "pod" {
+			if err := removal.client.removePod(ctx, removal.id); err != nil {
+				return err
+			}
+		} else if _, err := removal.client.run(ctx, removal.group, "rm", "--force", "--", removal.id); err != nil {
 			return err
 		}
 	}
