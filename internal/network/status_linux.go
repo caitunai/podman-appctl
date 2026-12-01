@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -205,12 +204,7 @@ func (q *statusQuery) bridgeStatusDNS(host config.HostNetwork, known, expected b
 			dns.State = "not_configured"
 			return dns
 		}
-		protocols := sockets[net.JoinHostPort(host.Gateway.Addr().String(), "53")]
-		dns.TCP, dns.UDP = new(protocols&resolvedTCP != 0), new(protocols&resolvedUDP != 0)
-		dns.State = "not_ready"
-		if *dns.TCP && *dns.UDP {
-			dns.State = "ready"
-		}
+		dns.State, dns.TCP, dns.UDP = resolvedListenerState(sockets, host.Gateway.Addr())
 	}
 	return dns
 }

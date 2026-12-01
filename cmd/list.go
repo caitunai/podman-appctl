@@ -24,7 +24,7 @@ func newInventoryCommand() *cobra.Command {
 		newListCommand("service", "List registered container and pod services and their IP and domain", network.ListServices),
 		newListCommand("project", "List registered projects and their services", network.ListProjects),
 		newContainerListCommand(),
-		newListCommand("dns", "List Appnet service domains and their hosts records", network.ListDNS),
+		newListCommand("dns", "List gateway DNS listeners and Appnet service domains", network.ListDNS),
 		newListCommand("veth", "List recorded Appnet veths and their attachment state", network.ListVeths),
 		newListCommand("snat", "List bridge outbound IPv4 SNAT rules as JSON", network.ListSNAT),
 	)

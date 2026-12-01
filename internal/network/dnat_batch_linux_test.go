@@ -75,8 +75,8 @@ func TestDNATBatchRejectsConflictsAndUnauthorizedMappings(t *testing.T) {
 func TestDelegatedDNATChecksHostPortsBeforePublishing(t *testing.T) {
 	privileged := DNATForward{Service: "web", Protocol: "tcp", HostPort: 443, ContainerPort: 8443}
 	desired := map[forwardPort]DNATForward{privileged.key(): privileged}
-	if err := checkDelegatedDNATPorts(t.Context(), expectCommands(t, nil), 1000, nil, desired); err == nil {
-		t.Fatal("delegated caller was allowed to claim a privileged port")
+	if err := checkDelegatedDNATPorts(t.Context(), expectCommands(t, nil), 1000, nil, desired); err == nil || !strings.Contains(err.Error(), "sudo env -u SUDO_UID") {
+		t.Fatalf("expected administrator invocation for a privileged host port, got %v", err)
 	}
 	if err := checkDelegatedDNATPorts(t.Context(), expectCommands(t, nil), 0, nil, desired); err != nil {
 		t.Fatalf("administrator port was rejected: %v", err)

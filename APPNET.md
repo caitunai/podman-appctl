@@ -206,11 +206,13 @@ Appnet 持有登记锁直至整批应用完成。校验通过后保存待完成�
 | `list bridge` | 每座已配置的 bridge，包含 `subnet`、配置网关 `gateway`、实际地址数组 `ipv4` 及 `domains`。`domains` 列出该 bridge 上与登记 IPv4 一致的 Appnet hosts 记录。 |
 | `list project` | 本机登记涉及的项目，包含项目名称和服务名称数组 `services`。 |
 | `list container [--pod <service>]` | 已登记的独立容器和登记 Pod 内的业务成员，包含当前状态、所属服务、项目和 bridge。Pod 成员在确认共享已接通的网络后显示该 Pod 的 `ipv4`、`domain` 和 `domain_state`。停止的成员仍列在清单中。 |
-| `list dns` | 与服务登记对应的 `.internal` 域名、`registered_ipv4`、标有 Appnet 的 `/etc/hosts` 地址 `hosts_ipv4`，以及记录状态。`present` 表示记录匹配，`missing` 表示缺少记录，`mismatch` 表示重复或地址不一致，`orphaned` 表示记录已无服务登记，`unknown` 表示观察失败。 |
+| `list dns` | `items` 对照调用者可见的 `.internal` 域名、登记地址 `registered_ipv4` 和 Appnet 管理的 `hosts_ipv4`。`present` 表示匹配，`missing` 表示缺少记录，`mismatch` 表示重复或地址不一致，`orphaned` 表示已无服务登记，`unknown` 表示观察失败。顶层 `listeners` 列出本机 Appnet 的 systemd-resolved drop-in 中声明的 IPv4 网关。 |
 | `list veth` | 运行时记录中的宿主机 veth、容器接口、服务、bridge、登记 IPv4 和接网状态。已验证接网的记录含 `ipv4`。宿主机接口消失时显示 `missing`，接口或命名空间与记录不符时显示 `stale`。 |
 | `list snat` | 每座 bridge 的出站 SNAT 子网、出口接口、源 IPv4 和规则安装状态。 |
 
 Pod 和服务项都包含 `registered_ipv4`。确认 veth 接网可用时才显示 `ipv4`。`domain` 是对应服务的 `<service>.internal`，`domain_state` 为 `present` 表示宿主机上有与登记地址匹配的 Appnet hosts 记录。服务停止或断开后仍保留清单项，应用可按 `attachment_state` 和 `domain_state` 判断当前可用信息。
+
+即使尚未部署服务，`list dns` 也会报告已配置的网关监听。每项包含 `unit`、`ipv4`、`port`、`tcp`、`udp` 和 `state`；网关与当前 bridge 匹配时还包含 `bridge`。TCP 和 UDP 53 都由 systemd-resolved 的主进程监听时为 `ready`，任一缺失时为 `not_ready`。查询失败时保留配置地址，状态为 `unknown`，对应协议字段为 `null`，命令返回非零。没有 Appnet drop-in 时 `listeners` 为空。
 
 stdout 输出一行带 `version`、`complete`、`items` 和 `issues` 的 JSON，系统命令及诊断写入 stderr。部分查询失败时，仍输出已取得的数据，标记 `complete: false` 并返回非零退出码。具体端口监听和 NAT 检查见 `appnet status`。
 

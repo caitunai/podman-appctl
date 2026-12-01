@@ -78,7 +78,7 @@ func checkDelegatedDNATPorts(ctx context.Context, run commandRunner, caller uint
 			continue
 		}
 		if port.port < 1024 {
-			return fmt.Errorf("publishing privileged host port %s requires the administrator root entry point", port)
+			return identity.AdministratorRequired(fmt.Sprintf("publishing privileged host port %s", port))
 		}
 		changed[port] = struct{}{}
 	}

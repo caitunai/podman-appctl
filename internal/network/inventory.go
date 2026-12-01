@@ -66,6 +66,23 @@ type DNSListEntry struct {
 	State          string       `json:"state"`
 }
 
+// DNSInventory includes host-wide gateway listeners alongside caller-visible records.
+type DNSInventory struct {
+	Inventory[DNSListEntry]
+	Listeners []DNSListener `json:"listeners"`
+}
+
+// DNSListener is an endpoint declared in Appnet's systemd-resolved drop-in.
+type DNSListener struct {
+	Unit   string     `json:"unit"`
+	Bridge string     `json:"bridge,omitempty"`
+	IPv4   netip.Addr `json:"ipv4"`
+	Port   uint16     `json:"port"`
+	TCP    *bool      `json:"tcp"`
+	UDP    *bool      `json:"udp"`
+	State  string     `json:"state"`
+}
+
 // VethListEntry reports an Appnet attachment record and its observed state.
 type VethListEntry struct {
 	Service            string     `json:"service"`

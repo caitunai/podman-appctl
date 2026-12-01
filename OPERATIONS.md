@@ -224,6 +224,8 @@ ip=$(sudo /usr/local/bin/appnet ip appnet-ops-demo --member appnet-ops-demo-web 
 
 ### 盘点本机资源
 
+要在部署容器前验证网关 DNS，以获授权的部署账号运行 `sudo appnet list dns | jq '{complete, listeners, items}'`。如果 Appnet 的 resolved drop-in 声明了 `10.201.55.1`，应在 `listeners` 中看到该地址和端口 53。`tcp` 和 `udp` 均为 `true` 表示 systemd-resolved 确实在监听。首次部署前 `items` 可以为空。排查时用 `sudo ss -H -4 -lntup 'sport = :53'` 对照监听地址和进程。
+
 在目标 Linux 主机上以试点服务的部署用户执行以下命令。管理员需要盘点所有用户时，在 root 会话中直接执行相同的 Appnet 子命令。每条命令在 stdout 输出一行 JSON，在 stderr 记录诊断。
 
 ```sh
@@ -263,6 +265,8 @@ www ALL=(root) NOPASSWD: NOSETENV: /usr/local/bin/appnet
 ```
 
 部署用户直接用 `sudo -n /usr/local/bin/appnet …` 操作自己登记的服务。要委托该用户创建 Pod 或移除专用 bridge，管理员在目标 bridge 的 `[host]` 或 `[[bridges]]` 段设置该用户的 `owner_uid`。移除 bridge 时还会校验所有登记和运行时记录的归属。配置写入、初始化、安装系统 unit 和首次手工 `attach` 使用管理员 root 入口。候选配置文件用 `appnet config validate ./candidate.toml` 以当前用户身份校验。
+
+例如，执行 `sudo appnet init --bridge br-app` 时，若 stderr 提示需要管理员入口，有完整 sudo 权限的管理员可执行 `sudo env -u SUDO_UID /usr/local/bin/appnet init --bridge br-app`。只获 Appnet 授权的部署账号应将该操作交给管理员。
 
 **待在 Linux 服务器验证。** 管理员先运行 `sudo visudo -c`。以仅获 Appnet sudo 权限的 `www` 执行 `sudo -n /usr/local/bin/appnet status --project appnet-demo` 和 `sudo -n /usr/local/bin/appnet ip appnet-ops-demo`，预期可查询自己的服务。再尝试 `sudo -n /usr/local/bin/appnet init`、`sudo -n /usr/local/bin/appnet config validate ./candidate.toml` 及对其他 UID 服务的 IP 查询，预期退出非零。运行 `sudo -n SUDO_UID=0 /usr/local/bin/appnet status` 时，预期 sudo 拒绝覆盖身份变量。若需回退，先通过 `visudo` 撤销整条 Appnet 授权并恢复旧版的精确规则，再替换回旧版二进制。
 

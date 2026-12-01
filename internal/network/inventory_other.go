@@ -35,9 +35,10 @@ func ListContainers(context.Context, io.Writer, string) (Inventory[ContainerList
 	return inventoryFailure[ContainerListEntry]("platform", errInventoryPlatform)
 }
 
-// ListDNS reports expected and observed Appnet hosts records.
-func ListDNS(context.Context, io.Writer) (Inventory[DNSListEntry], error) {
-	return inventoryFailure[DNSListEntry]("platform", errInventoryPlatform)
+// ListDNS reports gateway DNS listeners and Appnet hosts records.
+func ListDNS(context.Context, io.Writer) (DNSInventory, error) {
+	inventory, err := inventoryFailure[DNSListEntry]("platform", errInventoryPlatform)
+	return DNSInventory{Inventory: inventory}, err
 }
 
 // ListVeths reports the state of recorded Appnet veths.

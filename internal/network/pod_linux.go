@@ -22,7 +22,7 @@ func CreatePod(ctx context.Context, log io.Writer, name, project, bridge string,
 	}
 	if caller != 0 {
 		if owner != 0 && owner != caller {
-			return ServiceNetwork{}, fmt.Errorf("UID %d cannot create a pod for UID %d", caller, owner)
+			return ServiceNetwork{}, fmt.Errorf("UID %d cannot create a pod for UID %d. %s", caller, owner, identity.AdministratorHint)
 		}
 		owner = caller
 	} else if owner == 0 {
@@ -125,7 +125,7 @@ func CreatePod(ctx context.Context, log io.Writer, name, project, bridge string,
 
 func authorizePodCreation(caller uint32, bridge config.HostNetwork) error {
 	if caller != 0 && caller != bridge.OwnerUID {
-		return fmt.Errorf("UID %d is not authorized to register a pod on bridge %q", caller, bridge.Bridge)
+		return fmt.Errorf("UID %d is not authorized to register a pod on bridge %q. Administrator pod creation requires --owner-uid. %s", caller, bridge.Bridge, identity.AdministratorHint)
 	}
 	return nil
 }

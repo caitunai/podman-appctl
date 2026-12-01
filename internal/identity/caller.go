@@ -7,6 +7,9 @@ import (
 	"strconv"
 )
 
+// AdministratorHint describes how a full sudo administrator can request root scope.
+const AdministratorHint = "With full sudo access, replace 'sudo appnet' with 'sudo env -u SUDO_UID /usr/local/bin/appnet' and keep the original subcommand and arguments"
+
 // PrivilegedUID returns the invoking UID for an Appnet command running as root.
 // Sudo supplies SUDO_UID under the documented NOSETENV policy.
 func PrivilegedUID() (uint32, error) {
@@ -38,7 +41,12 @@ func RequireAdministrator(operation string) error {
 		return err
 	}
 	if uid != 0 {
-		return fmt.Errorf("%s requires the administrator root entry point", operation)
+		return AdministratorRequired(operation)
 	}
 	return nil
+}
+
+// AdministratorRequired reports that an operation is reserved for root.
+func AdministratorRequired(operation string) error {
+	return fmt.Errorf("%s requires the administrator root entry point. %s", operation, AdministratorHint)
 }

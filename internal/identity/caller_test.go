@@ -1,6 +1,21 @@
 package identity
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestRequireAdministratorExplainsDelegatedSudo(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires a root process to simulate sudo")
+	}
+	t.Setenv("SUDO_UID", "1000")
+	err := RequireAdministrator("initializing the host network")
+	if err == nil || !strings.Contains(err.Error(), "sudo env -u SUDO_UID /usr/local/bin/appnet") {
+		t.Fatalf("expected administrator invocation in permission error, got %v", err)
+	}
+}
 
 func TestPrivilegedUIDDistinguishesAdministratorAndSudoCaller(t *testing.T) {
 	for _, tc := range []struct {

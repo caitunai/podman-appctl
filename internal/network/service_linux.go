@@ -86,7 +86,7 @@ func serviceNetwork(service string, entry Registration, current attachment) Serv
 
 func authorizeService(caller uint32, service string, entry Registration) error {
 	if caller != 0 && caller != entry.OwnerUID {
-		return fmt.Errorf("UID %d is not authorized for service %q", caller, service)
+		return fmt.Errorf("UID %d is not authorized for service %q. Use the service owner's account. %s", caller, service, identity.AdministratorHint)
 	}
 	return nil
 }
@@ -115,7 +115,7 @@ func Attach(ctx context.Context, log io.Writer, service, bridge string, requeste
 	}
 	if requested != nil {
 		if caller != 0 {
-			return ServiceNetwork{}, errors.New("service registration requires the administrator root entry point")
+			return ServiceNetwork{}, identity.AdministratorRequired("service registration")
 		}
 		if err := requested.validate(service, false); err != nil {
 			return ServiceNetwork{}, err
@@ -379,7 +379,7 @@ func Detach(ctx context.Context, log io.Writer, service, bridge string, remove b
 		return ServiceNetwork{}, fmt.Errorf("invalid service name %q", service)
 	}
 	if remove && caller != 0 {
-		return ServiceNetwork{}, errors.New("removing registration requires the administrator root entry point")
+		return ServiceNetwork{}, identity.AdministratorRequired("removing registration")
 	}
 	store, err := openServiceStore(registryDirectory, runtimeDirectory)
 	if err != nil {

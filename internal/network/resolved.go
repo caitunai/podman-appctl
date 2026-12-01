@@ -137,18 +137,28 @@ func writeResolvedDropIn(root *os.Root, gateways []netip.Addr) (bool, error) {
 	if current == want {
 		return false, nil
 	}
-	previous, managed := strings.CutPrefix(current, resolvedDropInHeader)
-	if !managed || (previous != "" && !strings.HasSuffix(previous, "\n")) {
-		return false, errors.New("existing drop-in is not managed by Appnet")
-	}
-	for line := range strings.Lines(previous) {
-		value, extra := strings.CutPrefix(strings.TrimSuffix(line, "\n"), resolvedExtra)
-		if addr, err := netip.ParseAddr(value); !extra || err != nil || !addr.Is4() {
-			return false, errors.New("existing drop-in is not managed by Appnet")
-		}
+	if _, err := parseResolvedGateways(current); err != nil {
+		return false, err
 	}
 	err = atomicfile.Write(root, resolvedDropIn, []byte(want), 0o644, true)
 	return err == nil, err
+}
+
+func parseResolvedGateways(contents string) ([]netip.Addr, error) {
+	previous, managed := strings.CutPrefix(contents, resolvedDropInHeader)
+	if !managed || (previous != "" && !strings.HasSuffix(previous, "\n")) {
+		return nil, errors.New("existing drop-in is not managed by Appnet")
+	}
+	var gateways []netip.Addr
+	for line := range strings.Lines(previous) {
+		value, extra := strings.CutPrefix(strings.TrimSuffix(line, "\n"), resolvedExtra)
+		addr, err := netip.ParseAddr(value)
+		if !extra || err != nil || !addr.Is4() {
+			return nil, errors.New("existing drop-in is not managed by Appnet")
+		}
+		gateways = append(gateways, addr)
+	}
+	return gateways, nil
 }
 
 func resolvedListening(ctx context.Context, gateways []netip.Addr, run commandRunner, retired ...netip.Addr) (bool, error) {
@@ -173,6 +183,15 @@ const (
 	resolvedUDP = 1 << iota
 	resolvedTCP
 )
+
+func resolvedListenerState(sockets map[string]uint8, gateway netip.Addr) (state string, tcp, udp *bool) {
+	protocols := sockets[netip.AddrPortFrom(gateway, 53).String()]
+	state = "not_ready"
+	if protocols == resolvedUDP|resolvedTCP {
+		state = "ready"
+	}
+	return state, new(protocols&resolvedTCP != 0), new(protocols&resolvedUDP != 0)
+}
 
 func resolvedSocketProtocols(ctx context.Context, run commandRunner) (map[string]uint8, error) {
 	output, err := run(ctx, "systemctl", "show", "--property=MainPID", "--value", resolvedUnit)

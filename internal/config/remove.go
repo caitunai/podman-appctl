@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/caitunai/appnet/internal/atomicfile"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // RemoveBridge authorizes the caller and runs cleanup before publishing the new configuration.
@@ -59,7 +60,7 @@ func removeBridge(path, bridge string, caller uint32, prepare func(HostNetwork, 
 		return result, err
 	}
 	if caller != 0 && caller != target.OwnerUID {
-		return result, fmt.Errorf("UID %d is not authorized to remove bridge %q", caller, bridge)
+		return result, fmt.Errorf("UID %d is not authorized to remove bridge %q. %s", caller, bridge, identity.AdministratorHint)
 	}
 	resolver := "resolv." + bridge + ".conf"
 	if target.Primary {
