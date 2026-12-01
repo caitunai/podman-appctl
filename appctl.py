@@ -2,7 +2,7 @@
 # appctl V4.2 — Compose -> Podlet -> Quadlet -> systemd (Rootless Podman)
 #
 # Usage (run as the configured non-root deployment account):
-#   appctl deploy APP [--pull] [--force] [--env-file FILE] [--pod NAME | --managed-pod NAME] [--bridge NAME] [--ipv4 ADDRESS]
+#   appctl deploy APP [--pull] [--force] [--env-file FILE] [--pod NAME | --managed-pod NAME | --default-network] [--bridge NAME] [--ipv4 ADDRESS]
 #   appctl appnet-status [SERVICE | --project PROJECT]
 #   appctl {start,stop,restart} APP [SERVICE]
 #   appctl status APP [SERVICE] [--view runtime|network]
@@ -563,6 +563,13 @@ def load_manifest(path):
             fail(f'Invalid managed Pod record: {path}')
         if pod['ipv4'] is not None:
             checked_ipv4(pod['ipv4'], f'Managed Pod record {path}')
+    for key in ('network', 'network_pending'):
+        if key in manifest:
+            network = manifest[key]
+            if (not isinstance(network, dict) or set(network) not in (
+                    set(), {'bridge'}, {'pod'}, {'pod', 'bridge', 'service'})
+                    or any(not isinstance(value, str) or not NAME.fullmatch(value) for value in network.values())):
+                fail(f'Invalid project network in {path}')
     return manifest
 
 
@@ -1056,8 +1063,14 @@ def appnet_status(*args):
 
 
 def appnet_dnat():
-    report = appnet_reply(run(*SUDO_APPNET, 'dnat', 'list'), 'Appnet dnat list')
-    if report.get('complete') is not True or not isinstance(report.get('items'), list):
+    command = (*SUDO_APPNET, 'dnat', 'list')
+    result = run(*command, ok=(0, 1))
+    if result.returncode and not result.stdout.strip():
+        raise CommandError(command, result.returncode, '', result.stderr)
+    report = appnet_reply(result, 'Appnet dnat list')
+    if any(issue.get('component') == 'dnat_pending' for issue in report.get('issues', [])):
+        fail('Appnet has an unfinished DNAT batch; retry the originating project operation or ask the administrator to recover it')
+    if result.returncode or report.get('complete') is not True or not isinstance(report.get('items'), list):
         fail('Appnet dnat list did not return a complete mapping inventory')
     return report['items']
 
@@ -1166,11 +1179,58 @@ def create_project_pod(app, spec):
     return {**spec, 'id': identifier, 'ipv4': address}
 
 
-def select_project_pod(args, compose_pod, manifest):
+def installed_pod_registration(definition, pod):
+    for hook in definition.get('Service', {}).get('ExecStartPre', []):
+        parts = hook.split()
+        if len(parts) == 5 and parts[:3] == [APPCTL, '_appnet-pod-ready', pod]:
+            return {'service': literal(parts[3], 'Appnet registration'), 'bridge': literal(parts[4], 'Appnet bridge')}
+    return {}
+
+
+def remembered_network(manifest, explicit=False):
+    for key in ('network_pending', 'network'):
+        if key in manifest:
+            return manifest[key]
+    # Read legacy project-wide selections from the owned, installed definitions.
+    if manifest.get('managed_pod'):
+        return {}
+    bindings = manifest.get('appnet_units', {})
+    networks = []
+    for filename in container_services(manifest):
+        if filename in bindings:
+            networks.append({'bridge': bindings[filename]['bridge']})
+        else:
+            path = QUAD / filename
+            if not path.is_file() or path.is_symlink():
+                continue
+            definition = parse(path)
+            pod = installed_pod(definition)
+            networks.append({'pod': pod, **installed_pod_registration(definition, pod)} if pod else {})
+    if networks and any(value != networks[0] for value in networks):
+        if explicit:
+            return {}
+        fail('Inconsistent installed project networks; complete the previous deployment with its explicit network selection')
+    return networks[0] if networks else {}
+
+
+def network_description(selection, managed=None):
+    if managed:
+        return f'managed Pod {managed["name"]} on {managed["bridge"]}'
+    if 'pod' in selection:
+        detail = f' ({selection["service"]} on {selection["bridge"]})' if 'service' in selection else ''
+        return f'external Pod {selection["pod"]}{detail}'
+    return f'bridge {selection["bridge"]}' if selection else 'Compose/Podman network'
+
+
+def select_project_pod(args, compose_pod, manifest, previous):
     requested = getattr(args, 'managed_pod', None)
     name = requested or getattr(args, 'pod', None) or compose_pod
     bridge, ipv4 = getattr(args, 'bridge', None), getattr(args, 'ipv4', None)
     owned = manifest.get('managed_pod')
+    if getattr(args, 'default_network', False):
+        if owned:
+            fail(f'Remove the managed Pod for {args.app} before switching to the default network')
+        return None, None, None
     if owned:
         owned = dict(owned)
         if ((name and name != owned['name']) or (bridge and bridge != owned['bridge'])
@@ -1195,6 +1255,8 @@ def select_project_pod(args, compose_pod, manifest):
         if ipv4 is None:
             spec['auto_ipv4'] = True
         return requested, bridge, spec
+    if not name and not bridge:
+        return previous.get('pod'), previous.get('bridge'), None
     return name, bridge, None
 
 
@@ -1306,14 +1368,28 @@ def configure_deploy_network(app, pod, bridge, paths, containers, previous, repo
             matches = [item for item in report['services']
                        if item['owner_uid'] == os.getuid() and item['project'] == app
                        and item['workload']['kind'] == 'container' and item['workload']['name'] == meta['resource']]
+            if not matches:
+                resource = meta['resource']
+                if max(len(resource), len(app)) > 128:
+                    fail(f'Appnet registration requires project and container names of at most 128 characters: {app}, {resource}')
+                # Podman names may contain characters unsuitable for a service DNS label.
+                registration = re.sub(r'[^a-z0-9-]+', '-', resource.lower()).strip('-')[:63].rstrip('-')
+                command = ('sudo', 'env', '-u', 'SUDO_UID', APPNET, 'attach', registration,
+                           '--project', app, '--owner-uid', str(os.getuid()), '--container-name', resource,
+                           '--bridge', bridge)
+                fail(f'{resource} has no Appnet registration for project {app}. After the deployment user '
+                     f'initializes the container with --network=none, the administrator can run:\n{shlex.join(command)}')
             if len(matches) != 1 or matches[0]['bridge'] != bridge:
-                fail(f'Register {meta["resource"]} for project {app} on Appnet bridge {bridge} first')
+                fail(f'Existing Appnet registration for {meta["resource"]} does not uniquely match bridge {bridge}')
             entry = matches[0]
         binding = {'service': entry['service'], 'bridge': bridge} if bridge and not pod else None
+        old_binding = previous.get('appnet_units', {}).get(filename)
+        if filename in previous['files'] and old_binding != binding:
+            before = network_description(old_binding or previous.get('network', {}))
+            after = network_description(binding or ({'pod': pod} if pod else {}), managed)
+            fail(f'{filename}: {before} -> {after}. Remove the deployed unit with appctl before changing its standalone Appnet attachment')
         if binding:
             bindings[filename] = binding
-        if filename in previous['files'] and previous.get('appnet_units', {}).get(filename) != binding:
-            fail(f'Remove {filename} with appctl before changing its standalone Appnet attachment')
         if not (pod or entry):
             continue
         if (fields.get('Network', []) not in ([], ['none'])
@@ -1357,7 +1433,14 @@ def configure_deploy_network(app, pod, bridge, paths, containers, previous, repo
             replace.add('PodmanArgs')
         data = edit_quadlet_group(data, 'Container', replace, additions)
         path.write_text(data)
-    return bindings, ports, pod_network
+    selection = {}
+    if pod and not managed:
+        selection = {'pod': pod}
+        if pod_entry:
+            selection.update(service=pod_entry['service'], bridge=pod_entry['bridge'])
+    elif bridge and not managed:
+        selection = {'bridge': bridge}
+    return bindings, ports, pod_network, selection
 
 
 def bridge_dropin(meta, binding, starts):
@@ -1475,46 +1558,73 @@ def plan_dnat(manifest, desired, forwards):
     return [(key, key in actual) for key in sorted(remove)], sorted(add)
 
 
+def resume_dnat(manifest, manifest_path):
+    batch = manifest.get('dnat_pending')
+    if batch is None:
+        return False
+    command = [*SUDO_APPNET, 'dnat', 'apply']
+    for operation in ('remove', 'add'):
+        for key, forward in sorted(batch[operation].items()):
+            command.extend(('--' + operation, f'{forward["service"]}:{key}:{forward["target"]}'))
+    # Persist the journal's directory entry before Appnet can change the host.
+    directory = os.open(manifest_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    result = appnet_reply(run(*command, capture=False), 'Appnet dnat apply')
+    if any(type(result.get(key)) is not int or result[key] < 0 for key in ('added', 'updated', 'removed')):
+        fail('Appnet did not confirm the DNAT batch; retry this operation')
+    manifest['appnet_ports'] = batch['ports']
+    del manifest['dnat_pending']
+    save(manifest_path, manifest)
+    OUT.line('OK', f'Appnet DNAT: {result["added"]} added, {result["updated"]} updated, {result["removed"]} removed')
+    return True
+
+
 def apply_dnat(manifest, manifest_path, desired, changes):
     remove, add = changes
     if not (remove or add):
         return
-    owned = manifest.setdefault('appnet_ports', {})
-    if remove:
-        # Recheck the same keys after systemd stops or replaces any containers.
-        affected = {'appnet_ports': {key: owned[key] for key, _ in remove}}
-        remove, _ = plan_dnat(affected, {}, appnet_dnat())
-    for key, present in remove:
-        protocol, port = key.split(':')
-        if present:
-            run(*SUDO_APPNET, 'dnat', 'remove', '--protocol', protocol, '--host-port', port, capture=False)
-            OUT.line('OK', f'Withdrew Appnet DNAT {key}')
-        del owned[key]
+    owned = manifest.get('appnet_ports', {})
+    # Container updates can take time. Check ownership again before journaling
+    # an initial batch; replay uses exactly the already journaled arguments.
+    keys = {key for key, _ in remove} | set(add)
+    affected = {key: owned[key] for key in keys if key in owned}
+    targets = {key: desired[key] for key in add}
+    remove, add = plan_dnat({'appnet_ports': affected}, targets, appnet_dnat())
+    withdrawals = {key: owned[key] for key, present in remove if present}
+    additions = {key: desired[key] for key in add}
+    ports = dict(owned)
+    for key, _ in remove:
+        del ports[key]
+    ports.update(additions)
+    if not withdrawals and not additions:
+        manifest['appnet_ports'] = ports
         save(manifest_path, manifest)
-    for key in add:
-        protocol, port = key.split(':')
-        forward = desired[key]
-        owned[key] = forward
-        save(manifest_path, manifest)
-        run(*SUDO_APPNET, 'dnat', 'add', forward['service'], '--protocol', protocol,
-            '--host-port', port, '--container-port', str(forward['target']), capture=False)
-        OUT.line('OK', f'Published Appnet DNAT {key} to {forward["service"]}:{forward["target"]}')
+        return
+    manifest['dnat_pending'] = {'remove': withdrawals, 'add': additions, 'ports': ports}
+    save(manifest_path, manifest)
+    resume_dnat(manifest, manifest_path)
 
 
 def deploy(args, project, event):
     app = args.app
-    compose = compose_path(app)
     mp=project/'manifest.json'; sp=project/'state.json'
     manifest = load_manifest(mp)
     if manifest.get('remove_pending'):
         fail(removal_retry(args.app, manifest['remove_pending']))
+    recovered_dnat = resume_dnat(manifest, mp)
+    compose = compose_path(app)
     owned = manifest['files']
     state=load(sp,{})
     OUT.phase('[1/4] Generate & validate Quadlet')
     # Preflight all generated files and config sources before changing services.
     with tempfile.TemporaryDirectory(prefix='appctl-') as tmp:
         compose_pod, rendered = compose_for_podlet(compose, args.env_file)
-        pod_name, bridge, managed = select_project_pod(args, compose_pod, manifest)
+        explicit = compose_pod or any(getattr(args, flag, None) for flag in ('pod', 'managed_pod', 'bridge', 'default_network'))
+        previous = remembered_network(manifest, explicit)
+        pod_name, bridge, managed = select_project_pod(args, compose_pod, manifest, previous)
         desired_paths = generate_quadlets(compose, tmp, rendered)
         if not desired_paths or any(not p.is_file() or p.suffix not in TYPES for p in desired_paths.values()):
             fail('Unexpected Podlet output or no units')
@@ -1565,6 +1675,13 @@ def deploy(args, project, event):
             pod_info = managed_pod_unit_info(pod_unit)
             if current_pod_unit is not None and not manifest.get('managed_pod'):
                 fail(f'Unmanaged Pod unit: {pod_unit}')
+        elif pod and previous.get('pod') == pod_name and previous.get('service'):
+            if not appnet_pod:
+                fail(f'Cannot verify the saved Appnet network for external Pod {pod_name}')
+            report = appnet_status(previous['service'])
+            entry = registered_pod(pod, report)
+            if not entry or (entry['service'], entry['bridge']) != (previous['service'], previous['bridge']):
+                fail(f'External Pod {pod_name} no longer matches its saved Appnet registration')
         elif appnet_pod:
             # A shared pod registration may have a different name and project.
             report = appnet_status()
@@ -1572,16 +1689,21 @@ def deploy(args, project, event):
             report = appnet_status('--project', app)
         else:
             report = {'bridges': [], 'services': []}
-        bindings, ports, pod_network = configure_deploy_network(
+        bindings, ports, pod_network, selection = configure_deploy_network(
             app, pod or ({'Name': pod_name} if managed else None), bridge, desired_paths,
             containers, manifest, report, managed=managed, pod_unit=pod_unit.name if pod_unit else None)
+        if selection != previous or (managed and not manifest.get('managed_pod')):
+            OUT.line('PLAN', f'Project network: {network_description(previous)} -> {network_description(selection, managed)}')
         if managed_ready:
             pod_network = check_appnet_pod(pod, pod_name, bridge, ipv4=managed['ipv4'])
         registrations = {row['service']: row for row in report['services']}
+        addresses = {filename: checked_ipv4(registrations[binding['service']].get('expected_ipv4'), binding['service'])
+                     for filename, binding in bindings.items()}
         pod_members = {row.get('name'): row.get('id') for row in pod_network['members']} if pod_network else {}
         if ports:
             for other_app, other in project_manifests(app):
-                shared = ports.keys() & other.get('appnet_ports', {}).keys()
+                reserved = other.get('appnet_ports', {}).keys() | other.get('dnat_pending', {}).get('add', {}).keys()
+                shared = ports.keys() & reserved
                 if shared:
                     fail(f'Appnet host ports reserved by {other_app}: ' + ', '.join(sorted(shared)))
         forwards = appnet_dnat() if ports or manifest.get('appnet_ports') else []
@@ -1696,13 +1818,17 @@ def deploy(args, project, event):
         for f,m in stale.items(): OUT.line('PLAN',m['unit'],'removed from Compose')
         OUT.line('INFO',f'{len(updates)} to update, {len(plans)-len(updates)} unchanged, {len(stale)} to remove')
         if not (reload_needed or stale or updates or start_pod):
-            if owned_dropins != wanted_dropins.keys():
+            if (owned_dropins != wanted_dropins.keys() or manifest.get('network') != selection
+                    or 'network_pending' in manifest or addresses != manifest.get('appnet_ipv4', {})):
                 manifest['dropins'] = wanted_names
+                manifest['network'] = selection
+                manifest['appnet_ipv4'] = addresses
+                manifest.pop('network_pending', None)
                 save(mp, manifest)
             if any(dnat_changes):
                 apply_dnat(manifest, mp, ports, dnat_changes)
                 return 'success'
-            return 'noop'
+            return 'success' if recovered_dnat else 'noop'
         if not bindings and (reload_needed or stale):
             preflight_generator(desired, desired_paths, stale, dropin_changes)
         if create_pod and exists('pod', pod_name):
@@ -1716,6 +1842,7 @@ def deploy(args, project, event):
             manifest['appnet_units'] = {**manifest.get('appnet_units', {}), **bindings}
         if managed:
             manifest['managed_pod'] = managed
+        manifest['network_pending'] = selection
         save(mp,manifest)
         if create_pod:
             managed = create_project_pod(app, managed)
@@ -1773,6 +1900,8 @@ def deploy(args, project, event):
         state={f:v for f,v in state.items() if f in containers}; save(sp,state)
         manifest['dropins'] = wanted_names
         manifest['reload_pending'] = False
+        manifest['network'] = manifest.pop('network_pending')
+        manifest['appnet_ipv4'] = addresses
         manifest['deployed_at'] = now()
         save(mp, manifest)
         return 'success'
@@ -2039,7 +2168,11 @@ def show_service_list(args):
     selected = []
     for app, manifest in projects:
         services = select_container_service(container_services(manifest), app, args.service)
-        selected.extend((app, filename, services[filename])
+        claimed = {}
+        for key, forward in sorted(manifest.get('appnet_ports', {}).items()):
+            protocol, port = key.split(':')
+            claimed.setdefault(forward['file'], []).append(f'{port}->{forward["target"]}/{protocol} (Appnet)')
+        selected.extend((app, filename, services[filename], claimed.get(filename, []))
                         for filename in sorted(services, key=lambda name: Path(name).stem))
 
     target = list_service_name(args.app, args.service) if args.service else args.app
@@ -2054,7 +2187,7 @@ def show_service_list(args):
     observed = int(time.time())
     interfaces = None
     rows = []
-    for app, filename, meta in selected:
+    for app, filename, meta, declared_ports in selected:
         unit = meta['unit']
         info = unit_info(unit)
         path = QUAD / filename
@@ -2074,6 +2207,8 @@ def show_service_list(args):
                 if interfaces is None:
                     interfaces = host_interfaces()
                 ports = published_ports(container['Ports'], interfaces)
+        if declared_ports and not conflict:
+            ports = ', '.join(([ports] if ports != '-' else []) + declared_ports)
         if info.get('NeedDaemonReload') == 'yes':
             status += '*'
         rows.append((list_service_name(app, Path(filename).stem), status, uptime, ports))
@@ -2138,6 +2273,8 @@ def network_status_report(selector):
 
 def show_network_status(args, manifest, selected, runtime):
     OUT.header('status / network', args.app, args.service)
+    if manifest.get('dnat_pending'):
+        OUT.line('WARN', 'The project has an unconfirmed DNAT batch. Retry the interrupted operation.')
     managed = manifest.get('managed_pod') or {}
     reports, pod_endpoints, bridges, rows, mappings = {}, {}, {}, [], []
     for filename in selected or [None]:  # A retained project Pod can have no member units.
@@ -2153,11 +2290,8 @@ def show_network_status(args, manifest, selected, runtime):
         registration = managed['name'] if owned_pod else binding.get('service')
         bridge = binding.get('bridge', '-')
         if pod and not registration:
-            for hook in definition.get('Service', {}).get('ExecStartPre', []):
-                parts = hook.split()
-                if len(parts) == 5 and parts[:3] == [APPCTL, '_appnet-pod-ready', pod]:
-                    registration, bridge = parts[3:]
-                    break
+            binding = installed_pod_registration(definition, pod)
+            registration, bridge = binding.get('service'), binding.get('bridge', '-')
         if not registration:
             container = member
             if pod:
@@ -2448,20 +2582,61 @@ def show_compose_resources(args):
     return 0
 
 
+def check_running_service_network(filename, meta, container, manifest):
+    binding = manifest.get('appnet_units', {}).get(filename)
+    resource = meta['resource']
+    if binding:
+        check_appnet_ip(binding['service'], 'container', resource, require_container_id(container, resource),
+                        binding['bridge'], ipv4=manifest.get('appnet_ipv4', {}).get(filename))
+        return
+    definition = parse(QUAD / filename)
+    pod = installed_pod(definition)
+    managed = manifest.get('managed_pod', {})
+    saved = manifest.get('network', {})
+    expected_pod = managed.get('name') or saved.get('pod')
+    if expected_pod and expected_pod != pod:
+        fail(f'Installed Pod selection for {resource} differs from project Pod {expected_pod}')
+    if not pod:
+        return
+    if managed.get('name') == pod:
+        binding = {'service': pod, 'bridge': managed['bridge'], 'ipv4': managed['ipv4']}
+    elif saved.get('pod') == pod and saved.get('service'):
+        binding = saved
+    else:
+        binding = installed_pod_registration(definition, pod)
+    if binding:
+        actual = inspect_pod(pod)
+        if managed.get('name') == pod and actual['Id'] != managed['id']:
+            fail(f'Managed Pod {pod} has a different Pod ID')
+        check_appnet_pod(actual, binding['service'], binding['bridge'], ipv4=binding.get('ipv4'),
+                         member=(resource, require_container_id(container, resource)))
+
+
 def control(args, project, event):
     action = args.command
-    selected = selected_units(args, project)
+    runtime = {}
+    selected = selected_units(args, project, runtime)
+    manifest = load_manifest(project / 'manifest.json') if action == 'start' else {}
     OUT.phase('Resolve managed services')
     targets = []
+    failed_checks = []
     for f,m in selected.items():
-        info,obj = runtime_status(m)
+        info,obj = runtime[f]
         running = bool(obj and obj.get('State',{}).get('Running'))
         if action == 'start' and info.get('ActiveState')=='active' and running:
+            try:
+                check_running_service_network(f, m, obj, manifest)
+            except (DeployError, OSError, ValueError) as error:
+                OUT.error(error)
+                failed_checks.append(f'{m["unit"]}: {error}')
+                continue
             event('skip',unit=m['unit'],reason='already running')
         elif action == 'stop' and info.get('ActiveState')=='inactive' and not running:
             event('skip',unit=m['unit'],reason='already stopped')
         else:
             targets.append(m)
+    if failed_checks:
+        fail('Running service network check failed: ' + ', '.join(failed_checks))
     if not targets: return 'noop'
     OUT.phase('Apply & verify')
     for m in targets: event(action+'_begin',unit=m['unit'])
@@ -2587,6 +2762,7 @@ def remove_deployment(args, project, event):
     else:
         selected = services
 
+    resume_dnat(manifest, mp)
     # Removing a unit can propagate a stop to dependent services.
     kept = {name: unit_info(meta['unit']) for name, meta in services.items() if name not in selected}
     removed_units = {meta['unit'] for meta in selected.values()}
@@ -2628,7 +2804,8 @@ def remove_deployment(args, project, event):
             owned_members.add(require_container_id(container, name))
     if managed:
         for other, state in project_manifests(args.app):
-            if managed['name'] in installed_project_pods(container_services(state)):
+            referenced = {state.get(key, {}).get('pod') for key in ('network', 'network_pending')}
+            if managed['name'] in referenced or managed['name'] in installed_project_pods(container_services(state)):
                 fail(f'Pod {managed["name"]} is still used by project {other}')
         pod_unit = project_pod_unit(args.app)
         installed_dropin(pod_unit)
@@ -2704,6 +2881,7 @@ def remove_deployment(args, project, event):
     for filename in removed_files:
         files.pop(filename)
         appnet_units.pop(filename, None)
+        manifest.get('appnet_ipv4', {}).pop(filename, None)
     manifest['dropins'] = sorted(str(path.relative_to(QUAD)) for path in owned_dropins - removed_dropins)
     manifest['named_volumes'] = [name for name in manifest['named_volumes']
                                  if ('volume', name) not in removed_resources]
@@ -2713,6 +2891,8 @@ def remove_deployment(args, project, event):
         event('pod_removed', unit=pod_unit.name, pod=managed['name'])
     if not kept:
         manifest['reload_pending'] = False
+        manifest.pop('network', None)
+        manifest.pop('network_pending', None)
     save(mp, manifest)
     for meta in selected.values():
         event('removed', unit=meta['unit'])
@@ -2743,6 +2923,7 @@ def parse_args(argv=None):
     pod_options = p.add_mutually_exclusive_group()
     pod_options.add_argument('--pod', metavar='NAME', help='Join an existing Podman pod (overrides x-appctl-pod)')
     pod_options.add_argument('--managed-pod', metavar='NAME', help='Join an existing pod or create a project-owned Appnet pod if absent')
+    pod_options.add_argument('--default-network', action='store_true', help='Use the Compose/Podman network instead of the saved external pod or bridge')
     p.add_argument('--bridge', metavar='NAME', help='Use a registered Appnet bridge or verify the selected pod bridge')
     p.add_argument('--ipv4', metavar='ADDRESS', type=ipaddress.IPv4Address, help='Request a specific managed Pod IPv4 (default: Appnet allocates one)')
     p.add_argument('--env-file', type=Path, metavar='FILE', default=argparse.SUPPRESS, help=env_help)
@@ -2808,6 +2989,8 @@ def parse_args(argv=None):
         if args.managed_pod is None:
             parser.error('--ipv4 requires --managed-pod')
         args.ipv4 = str(args.ipv4)
+    if args.command == 'deploy' and args.default_network and args.bridge:
+        parser.error('--default-network and --bridge are mutually exclusive')
     if args.command == 'remove' and args.remove_pod and args.service:
         parser.error('--pod requires removing the whole project')
     for field in ('app', 'service', 'project', 'pod', 'managed_pod', 'bridge'):

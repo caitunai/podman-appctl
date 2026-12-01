@@ -443,7 +443,7 @@ curl --connect-timeout 5 http://127.0.0.1:18001/
 | 启停或重建已登记的独立容器 | appctl 生成的用户单元执行 `create → init → sudo appnet attach → start`，以 `sudo appnet ip <登记名>` 核对容器 ID、bridge 和 IPv4 后向 systemd 报告就绪，停止后调用普通 `detach`。 |
 | 启停或重建 Pod 成员 | 启动前检查 `sudo appnet ip <Pod 登记名>`，启动后加 `--member <容器名>` 核对正在运行的成员与 Pod 共享 IPv4。整组的 `attach`、`detach` 由 Pod 的运维流程或用户单元调用。 |
 | 项目托管 Pod | `appctl deploy --managed-pod` 直接加入已有 Pod。目标缺失时按所选 bridge 调用 `sudo appnet pod create`，支持自动分配或显式指定 IPv4。appctl 保存返回的固定地址，并安装负责 infra 接网与启动的 systemd 用户单元。`appctl remove <项目> --pod` 经归属检查后调用 `sudo appnet pod remove`。 |
-| 发布或撤回 Compose 端口 | appctl 用 `sudo appnet dnat list` 核对宿主机端口登记，再按变更调用 `dnat add/remove`。Appnet 保存并应用宿主机规则。 |
+| 发布或撤回 Compose 端口 | appctl 用 `sudo -n appnet dnat list` 核对宿主机端口登记，把本次变更记录在项目清单中，再调用一次 `dnat apply`。重试时优先重放未确认批次，收到成功回执后更新端口归属。 |
 | 查看网络与端口监听 | `appctl appnet-status` 调用 `sudo appnet status`。宿主机状态和 bridge 信息可随过滤后的服务一起查询。 |
 | 永久释放 IP 或删除 bridge | 管理员在容器下线后使用 `detach --remove` 或 Appnet 的管理员 `remove` 命令。 |
 

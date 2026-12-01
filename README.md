@@ -236,7 +236,7 @@ For multi-service projects, define an explicit shared Compose network if service
 ## Commands
 
 ```text
-appctl deploy APP [--pull] [--force] [--env-file FILE] [--pod NAME | --managed-pod NAME] [--bridge NAME] [--ipv4 ADDRESS]
+appctl deploy APP [--pull] [--force] [--env-file FILE] [--pod NAME | --managed-pod NAME | --default-network] [--bridge NAME] [--ipv4 ADDRESS]
 appctl start APP [SERVICE]
 appctl stop APP [SERVICE]
 appctl restart APP [SERVICE]
@@ -300,7 +300,7 @@ appctl appnet-status --project myapp
 appctl appnet-status backend-network
 ```
 
-Put `x-appctl-pod: backend` on its own line at the top level of `compose.yml` to apply the same pod to every service on each deploy. Use a literal Podman pod name, optionally quoted. A command-line `--pod` takes precedence. Keep passing a CLI-only selection on later deploys. Start and restart use the installed selection.
+Put `x-appctl-pod: backend` on its own line at the top level of `compose.yml` to apply the same pod to every service. A command-line Pod selection takes precedence over Compose. With neither a Compose Pod nor a command-line network selection, deploy reuses the saved external Pod or standalone bridge. On upgrade, appctl reads the prior selection from installed units. Use `--default-network` to leave an external Pod and return to the network defined by Compose or Podman. Remove a standalone Appnet unit before changing its network, and remove any obsolete Compose Pod directive before the next plain deploy.
 
 The deployment account must own the selected pod. For an ordinary shared-network pod, configure port publishing on the pod itself. For an existing Appnet pod, the pod operator prepares the registered, attached infra container before appctl starts its members. Each member shares the pod's fixed IPv4 and has its own application listening ports.
 
@@ -310,11 +310,13 @@ appctl status myapp
 appctl remove myapp --pod
 ```
 
-`--managed-pod` joins an existing Podman pod of the given name. For an existing Pod, keep passing its name on deploy or set `x-appctl-pod` in Compose. To create a missing Pod, supply `--bridge`. Appnet allocates a free IPv4 on that bridge unless you request a specific address with `--ipv4 ADDRESS`. appctl records the address returned by Appnet and uses it to verify the Pod on subsequent starts. A newly created Pod belongs to the project and its member units depend on a generated systemd user unit for the infra container. Later deployments reuse that selection. `status` displays the Pod and whether appctl created it. Use `remove APP --pod` to remove the project services and their project-created Pod. Pod creation and removal require explicit Appnet authorization. [Managed Pod setup](OPERATIONS.md#项目托管-pod)
+`--managed-pod` joins an existing Podman pod of the given name and records it as external. To create a missing Pod, supply `--bridge`. Appnet allocates a free IPv4 on that bridge unless you request a specific address with `--ipv4 ADDRESS`. appctl records the address returned by Appnet and uses it to verify the Pod on subsequent starts. A newly created Pod belongs to the project and its member units depend on a generated systemd user unit for the infra container. Later deployments reuse that selection. `status` displays the Pod and whether appctl created it. Use `remove APP --pod` to remove the project services and their project-created Pod. Pod creation and removal require explicit Appnet authorization. [Managed Pod setup](OPERATIONS.md#项目托管-pod)
 
 For standalone Appnet containers, the administrator prepares the bridge and registers the container name, project and deployment UID using `appnet attach`. Both `attach --container-name` and `attach --pod-name` accept an optional `--ipv4`. Appnet saves the allocated or requested address at first registration. Later `attach SERVICE` calls reuse it. To move a standalone service to or from Appnet, remove the deployed unit first, prepare the registration if needed, and redeploy.
 
-The systemd startup hooks use `appnet ip <registration>` to verify the live Pod or standalone container. After a Pod member starts, the hook also checks `appnet ip <registration> --member <container-name>` against the member's actual container ID and the Pod IPv4. Deployments with published ports read `appnet dnat list` to check host-port ownership. Install an Appnet version with caller authorization and configure the shared [Appnet sudo entry](OPERATIONS.md#61-配置受限-sudo) before upgrading appctl.
+The systemd startup hooks use `appnet ip <registration>` to verify the live Pod or standalone container. For a Pod member they use `--member <container-name>` to verify its identity and shared IPv4. Calling `appctl start` on an already running Appnet service performs the network check before reporting it as unchanged. A failed check identifies the service and leaves repairs to the operator.
+
+Deploy and remove check port ownership with `appnet dnat list` and submit the changes together with `appnet dnat apply`. appctl saves the exact batch before calling Appnet and commits local port ownership after a successful reply. Retry the interrupted operation to replay the batch before reading the inventory. Install an Appnet version with caller authorization and configure the shared [Appnet sudo entry](OPERATIONS.md#61-配置受限-sudo) before upgrading appctl.
 
 For either Appnet mode, appctl mounts the bridge's resolver file at `/etc/resolv.conf` read-only and turns Compose `ports` into Appnet DNAT mappings. Use fixed TCP or UDP mappings such as `"18080:80"` or `"15353:53/udp"`. Appnet publishes on physical IPv4 interfaces and supports local access through loopback. Omit Compose networks and DNS overrides for these deployments. Use `appnet-status` to check Appnet mappings and listeners. It forwards the JSON and exit status from Appnet, including partial reports.
 
@@ -343,7 +345,7 @@ The table shows `SERVICE`, `STATUS`, `UPTIME`, and `PORTS`, sorted by project an
 
 `STATUS` combines systemd and container state. Common values include `up`, `down`, `failed`, `paused`, and `restart`. `missing` means the systemd unit was not found. `no-ctr` means systemd reports the service active while its container is absent. `run-only` means the container is running while the systemd unit is inactive.
 
-`UPTIME` measures time since the current container started. `PORTS` shows its published host ports. For example, `all:8080` binds on all interfaces, `local:5432` binds on loopback, and `eth0:8443->443` forwards host port 8443 to port 443 in the container. TCP is implicit. Other protocols display a suffix such as `/udp`. A specific address is shown as `bound` if the interface cannot be resolved. A dash indicates unavailable uptime or no live published ports.
+`UPTIME` measures time since the current container started. `PORTS` includes live Podman bindings such as `local:5432` and `eth0:8443->443`. An entry such as `18080->80/tcp (Appnet)` is a port recorded in the project manifest and stays visible when the service stops. Use `status --network` for installed rules and target listeners, and `inspect` for ports declared in the current Compose file.
 
 ### Remove deployed services
 

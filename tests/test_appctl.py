@@ -238,6 +238,13 @@ class DeployTests(unittest.TestCase):
                 patch.object(appctl, 'inspect_pod', return_value=pod):
             self.assertEqual(self.deploy(managed_pod='backend'), 'success')
             self.assertNotIn('managed_pod', self.manifest())
+            self.assertEqual(self.manifest()['network'], {'pod': 'backend'})
+            # Recover the selection from pre-upgrade Quadlets on the next deploy.
+            legacy = self.manifest()
+            del legacy['network']
+            appctl.save(self.state / 'demo/manifest.json', legacy)
+            self.assertEqual(self.deploy(), 'noop')
+            self.assertEqual(self.manifest()['network'], {'pod': 'backend'})
             self.assertFalse(appctl.project_pod_unit('demo').exists())
             self.assertIn('--pod=backend', (self.quad / 'web.container').read_text())
             output = StringIO()
@@ -246,6 +253,8 @@ class DeployTests(unittest.TestCase):
             self.assertIn('existing | Running', output.getvalue())
             self.remove('--pod', expected=1)
             self.assertIn('web.service', self.running)
+            self.assertEqual(self.deploy(default_network=True), 'success')
+            self.assertNotIn('--pod=', (self.quad / 'web.container').read_text())
 
     def test_project_creates_managed_pod_once_starts_it_before_members_and_can_remove_it(self):
         self.check_managed_pod_deployment('10.201.55.30')
@@ -357,15 +366,20 @@ class DeployTests(unittest.TestCase):
         resolver.write_text('nameserver 10.201.56.1\n')
         executable = self.base / 'appnet'
         executable.touch()
+        batches, selectors = [], []
+        lost_withdrawal_reply = False
 
         def run(*args, **kwargs):
-            if args == (*appctl.SUDO_APPNET, 'status'):
+            nonlocal lost_withdrawal_reply
+            if args in ((*appctl.SUDO_APPNET, 'status'), (*appctl.SUDO_APPNET, 'status', 'shared-pod')):
+                selectors.append(args[4:])
                 return SimpleNamespace(stdout=json.dumps({
                     'version': 1, 'complete': False, 'bridges': [], 'services': report['services'],
                     'issues': [{'component': 'podman', 'resource': 'unrelated-service'}],
                 }), stderr='unrelated service lookup failed', returncode=1)
             if args == (*appctl.SUDO_APPNET, 'dnat', 'list'):
-                return SimpleNamespace(stdout=json.dumps({'version': 1, 'complete': True, 'items': report['dnat']}))
+                self.assertFalse(self.manifest().get('dnat_pending'), 'pending batch must be replayed before inventory')
+                return SimpleNamespace(stdout=json.dumps({'version': 1, 'complete': True, 'items': report['dnat']}), returncode=0)
             if args == (*appctl.SUDO_APPNET, 'ip', 'shared-pod'):
                 return SimpleNamespace(stdout=json.dumps({
                     'version': 1, 'service': 'shared-pod', 'kind': 'pod', 'name': 'backend',
@@ -373,16 +387,20 @@ class DeployTests(unittest.TestCase):
                     'members': [{'name': name, 'id': 'c' * 64, 'ipv4': '10.201.56.30'}
                                 for name in self.running.values()],
                 }))
-            if args[:3] == appctl.SUDO_APPNET and args[3:5] == ('dnat', 'add'):
-                self.assertEqual(args[5], 'shared-pod')
-                report['dnat'].append({'service': args[5], 'protocol': args[7],
-                                       'host_port': int(args[9]), 'container_port': int(args[11]),
-                                       'state': 'installed'})
-                return SimpleNamespace()
-            if args[:3] == appctl.SUDO_APPNET and args[3:5] == ('dnat', 'remove'):
-                self.assertEqual(args[5:], ('--protocol', 'tcp', '--host-port', '18080'))
-                report['dnat'][:] = [row for row in report['dnat'] if row['host_port'] != 18080]
-                return SimpleNamespace()
+            if args[:5] == (*appctl.SUDO_APPNET, 'dnat', 'apply'):
+                batches.append(args[5:])
+                for flag, value in zip(args[5::2], args[6::2]):
+                    service, protocol, port, target = value.split(':')
+                    if flag == '--remove':
+                        report['dnat'][:] = [row for row in report['dnat'] if row['host_port'] != int(port)]
+                    else:
+                        report['dnat'].append({'service': service, 'protocol': protocol, 'host_port': int(port),
+                                               'container_port': int(target), 'state': 'installed'})
+                if '--remove' in args and not lost_withdrawal_reply:
+                    lost_withdrawal_reply = True
+                    return SimpleNamespace(stdout='')
+                return SimpleNamespace(stdout=json.dumps({'version': 1, 'added': args.count('--add'),
+                                                          'updated': 0, 'removed': args.count('--remove')}))
             return self.run_command(*args, **kwargs)
 
         with patch.object(appctl, 'APPNET', str(executable)), \
@@ -398,8 +416,19 @@ class DeployTests(unittest.TestCase):
             self.assertIn('_appnet-pod-ready backend shared-pod br-backend', content)
             self.assertIn('_appnet-pod-member backend shared-pod br-backend systemd-web web.service', content)
             self.assertNotIn('PublishPort=', content)
-            self.assertEqual(self.deploy(pod='backend'), 'noop')
+            self.assertEqual(self.deploy(), 'noop')
+            self.assertEqual(selectors, [(), ('shared-pod',)])
+            self.assertEqual(self.manifest()['network'], {'pod': 'backend', 'service': 'shared-pod', 'bridge': 'br-backend'})
+            args = SimpleNamespace(command='start', app='demo', service='web')
+            with patch.object(appctl, 'check_appnet_pod') as check:
+                self.assertEqual(appctl.control(args, self.state / 'demo', lambda *a, **kw: None), 'noop')
+                check.assert_called_once_with(pod, 'shared-pod', 'br-backend', ipv4=None, member=('systemd-web', 'c' * 64))
+            self.remove('web', expected=1)
+            self.assertIn('tcp:18080', self.manifest()['appnet_ports'])
             self.remove('web')
+        self.assertEqual(batches, [('--add', 'shared-pod:tcp:18080:80', '--add', 'shared-pod:udp:15353:53'),
+                                   ('--remove', 'shared-pod:tcp:18080:80'),
+                                   ('--remove', 'shared-pod:tcp:18080:80')])
         self.assertEqual({row['host_port'] for row in report['dnat']}, {18081, 15353})
         self.assertEqual(set(self.manifest()['appnet_ports']), {'udp:15353'})
 
@@ -408,7 +437,8 @@ class DeployTests(unittest.TestCase):
         resolver = self.base / 'resolv.conf'
         resolver.write_text('nameserver 10.201.55.1\n')
         status = {'services': [{'service': 'demo-web', 'project': 'demo', 'owner_uid': os.getuid(),
-                                'bridge': 'br-app', 'workload': {'kind': 'container', 'name': 'systemd-web'},
+                                'bridge': 'br-app', 'expected_ipv4': '10.20.0.30',
+                                'workload': {'kind': 'container', 'name': 'systemd-web'},
                                 'attachment': {'state': 'detached'}}],
                   'dnat': []}
         with patch.object(appctl, 'appnet_status', return_value=status) as read_status, \
@@ -419,8 +449,63 @@ class DeployTests(unittest.TestCase):
             self.assertIn('_appnet-start demo-web systemd-web web.service', path.read_text())
             self.assertIn('_appnet-detach demo-web', path.read_text())
             self.assertIn('Network=none', (self.quad / 'web.container').read_text())
+            status['services'][0]['attachment']['state'] = 'attached'
+            with patch.object(appctl, 'check_appnet_ip') as check:
+                self.assertEqual(self.deploy(), 'noop')
+                check.assert_called_once_with('demo-web', 'container', 'systemd-web', 'c' * 64, 'br-app', ipv4='10.20.0.30')
+                check.side_effect = appctl.DeployError('veth missing')
+                self.calls.clear()
+                with self.assertRaisesRegex(appctl.DeployError, 'web.service: veth missing'), redirect_stderr(StringIO()):
+                    appctl.control(SimpleNamespace(command='start', app='demo', service=None),
+                                   self.state / 'demo', lambda *a, **kw: None)
+                self.assertFalse(self.calls)
             self.remove('web')
             self.assertFalse(path.exists())
+
+    def test_missing_registration_reports_admin_attach_command(self):
+        self.desired = {'web.container': quadlet('ContainerName=demo-web\n')}
+        with patch.object(appctl, 'appnet_status', return_value={'services': []}), \
+                self.assertRaises(appctl.DeployError) as failure:
+            self.deploy(bridge='br-app')
+        self.assertIn(f'sudo env -u SUDO_UID {appctl.APPNET} attach demo-web --project demo '
+                      f'--owner-uid {os.getuid()} --container-name demo-web --bridge br-app', str(failure.exception))
+        self.assertNotIn('--ipv4', str(failure.exception))
+        self.assertFalse(self.running)
+
+    def test_redeploy_replays_exact_dnat_batch_before_reading_inventory(self):
+        self.desired = {'web.container': quadlet()}
+        self.deploy()
+        path = self.state / 'demo/manifest.json'
+        manifest = self.manifest()
+        old = {'service': 'shared', 'file': 'web.container', 'target': 80}
+        new = {**old, 'target': 8080}
+        key = 'tcp:18080'
+        manifest['appnet_ports'] = {key: old}
+        args = (*appctl.SUDO_APPNET, 'dnat', 'apply', '--remove', 'shared:tcp:18080:80',
+                '--add', 'shared:tcp:18080:8080')
+        forwards = [{'service': 'shared', 'protocol': 'tcp', 'host_port': 18080, 'container_port': 80, 'state': 'installed'}]
+        changes = appctl.plan_dnat(manifest, {key: new}, forwards)
+        with patch.object(appctl, 'appnet_dnat', return_value=forwards), \
+                patch.object(appctl, 'run', return_value=SimpleNamespace(stdout='')) as apply, \
+                self.assertRaisesRegex(appctl.DeployError, 'valid JSON'):
+            appctl.apply_dnat(manifest, path, {key: new}, changes)
+        apply.assert_called_once_with(*args, capture=False)
+        self.assertEqual(self.manifest()['appnet_ports'], {key: old})
+        self.assertIn('dnat_pending', self.manifest())
+
+        def retry(*command, **kwargs):
+            if command == args:
+                return SimpleNamespace(stdout='{"version":1,"added":0,"updated":0,"removed":0}')
+            return self.run_command(*command, **kwargs)
+
+        def inventory():
+            self.assertEqual(self.manifest()['appnet_ports'], {key: new})
+            self.assertNotIn('dnat_pending', self.manifest())
+            raise appctl.DeployError('inventory checked after replay')
+
+        with patch.object(appctl, 'run', side_effect=retry), patch.object(appctl, 'appnet_dnat', side_effect=inventory), \
+                self.assertRaisesRegex(appctl.DeployError, 'after replay'):
+            self.deploy()
 
     def test_appnet_refuses_to_adopt_an_existing_manual_dnat(self):
         forward = {'file': 'web.container', 'service': 'shared-pod', 'target': 80}
@@ -1338,6 +1423,18 @@ class RuntimeReadTests(unittest.TestCase):
         ])
         for value in ('hidden-id', 'hidden-image', 'hidden-command', 'unmanaged', 'cache.volume'):
             self.assertNotIn(value, report)
+
+    def test_list_shows_only_selected_services_appnet_claims_even_when_stopped(self):
+        path = self.root / 'demo/manifest.json'
+        manifest = appctl.load_manifest(path)
+        manifest['appnet_ports'] = {
+            'tcp:18080': {'service': 'backend', 'file': 'api.container', 'target': 80},
+            'udp:15353': {'service': 'backend', 'file': 'worker.container', 'target': 53},
+        }
+        appctl.save(path, manifest)
+        report, _ = self.list_services(['ps', 'demo', 'api'], [], {'api-custom.service': {'LoadState': 'not-found'}})
+        self.assertIn('18080->80/tcp (Appnet)', report)
+        self.assertNotIn('15353', report)
 
     def test_list_and_ps_support_project_and_service_filters(self):
         units = {

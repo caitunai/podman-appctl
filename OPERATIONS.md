@@ -524,17 +524,19 @@ podman rm --force appnet-web
 sudo env -u SUDO_UID /usr/local/bin/appnet detach appnet-web
 ```
 
-完成下一节的 sudo 授权后，由部署用户执行 `appctl deploy appnet-web --bridge br-app`。后续部署继续提供同一 `--bridge`，普通 `start`、`stop` 和 `restart` 沿用已安装的单元。临时停止保留固定 IP 及发布端口，下次启动会恢复 veth 和域名。
+完成下一节的 sudo 授权后，由部署用户执行 `appctl deploy appnet-web --bridge br-app`。后续 `appctl deploy appnet-web` 复用已记录的 bridge。使用外部 Pod 的项目也会记住 Pod 名称及已发现的 Appnet 登记名。首次部署缺少独立容器登记时，appctl 打印供管理员执行的首次 attach 命令，其中包含项目、部署 UID、容器和 bridge。临时停止保留固定 IP 及发布端口，下次启动会恢复 veth 和域名。
 
 ### 日常 sudo 授权
 
 管理员先安装带调用者权限检查的 Appnet，再按第 6.1 节配置部署账号的免密授权。升级 appctl 可执行文件前先完成这两步。已安装的 systemd 单元会在启动时调用新版 appctl。
 
-部署时按部署 UID 和 Podman 名称查找登记，支持同一部署 UID 的跨项目共享 Pod。接网、逐成员查询和端口更新都使用同一个 sudo 入口。
+首次发现外部 Pod 时，appctl 从 `status` 按部署 UID 和 Podman 名称查找登记。记录登记名后，后续部署使用 `status <登记名>`，支持同一部署 UID 的跨项目共享 Pod。接网、逐成员查询和批量端口更新都使用同一个 sudo 入口。
 
-部署账号可发布同协议下空闲的高位宿主机端口。宿主机防火墙仍负责控制访问来源。
+多端口部署会将撤回和发布合并为一次调用。收到失败或回执丢失后，部署用户重试原 deploy 或 remove。appctl 会在读取端口清单前重放项目中保存的批次。若提示其他项目留下未完成批次，先恢复对应项目，或请管理员按本手册的 DNAT 恢复步骤处理。
 
 ### 待验证与回滚
+
+以下项目待在 Linux 试点机验证。部署用户分别对已部署的独立容器和外部 Pod 项目执行不带网络参数的 deploy，预期沿用原 bridge 或 Pod，外部 Pod 的所有权继续归原所有者。对运行中的服务执行 `appctl start <项目> <服务>`，预期已接网服务跳过重启，接网检查失败时返回非零并指出服务名。核对 `list` 中标有 Appnet 的登记端口、`status --network` 中的实际规则与监听，以及 `inspect` 中的 Compose 声明。使用同一宿主机端口更换目标端口时，核对一次批量替换后的规则和实际访问结果。回退前先用当前版本完成所有未确认批次，恢复匹配的 appctl 与 sudoers，并在旧版 deploy 时显式传回原 Pod 或 bridge。
 
 在试点 Linux 服务器上，由部署用户执行以下命令。Python 测试使用仓库源码和模拟的宿主机命令。
 
