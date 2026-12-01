@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // RemoveService removes a registered Podman target and its Appnet resources.
@@ -22,7 +23,7 @@ func RemovePod(ctx context.Context, log io.Writer, service string) error {
 }
 
 func removeRegisteredService(ctx context.Context, log io.Writer, service string, podOnly bool) error {
-	caller, err := serviceCaller()
+	caller, err := identity.PrivilegedUID()
 	if err != nil {
 		return err
 	}
@@ -53,7 +54,7 @@ func removeRegisteredService(ctx context.Context, log io.Writer, service string,
 
 // RemoveBridge removes a configured bridge and the services that use it.
 func RemoveBridge(ctx context.Context, log io.Writer, bridge string) (config.Result, error) {
-	caller, err := serviceCaller()
+	caller, err := identity.PrivilegedUID()
 	if err != nil {
 		return config.Result{}, err
 	}

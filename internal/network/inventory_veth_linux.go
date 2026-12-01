@@ -5,14 +5,16 @@ import (
 	"context"
 	"io"
 	"maps"
-	"os"
 	"slices"
+
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // ListVeths reports the state of recorded Appnet veths.
 func ListVeths(ctx context.Context, log io.Writer) (Inventory[VethListEntry], error) {
-	if os.Geteuid() != 0 {
-		return inventoryFailure[VethListEntry]("authorization", errInventoryRoot)
+	caller, err := identity.PrivilegedUID()
+	if err != nil {
+		return inventoryFailure[VethListEntry]("authorization", err)
 	}
 	store, err := openStatusStore(registryDirectory, runtimeDirectory)
 	if err != nil {
@@ -33,6 +35,9 @@ func ListVeths(ctx context.Context, log io.Writer) (Inventory[VethListEntry], er
 	items := make([]VethListEntry, 0, len(names))
 	for _, name := range names {
 		current := store.attachments[name]
+		if caller != 0 && current.Registration.OwnerUID != caller {
+			continue
+		}
 		item := VethListEntry{
 			Service: name, Project: current.Registration.Project, Bridge: current.Bridge, HostInterface: current.HostInterface,
 			ContainerInterface: containerInterface, RegisteredIPv4: current.CIDR.Addr(), State: "unknown",

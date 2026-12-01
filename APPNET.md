@@ -56,19 +56,19 @@ go build -o appnet .
 | `appnet detach <service>` | `www` 通过受限入口，在应用停止或启动中断后调用。管理员永久下线服务时使用 `--remove`。 | 已停用且归属明确的网络资源及服务域名已清理。`--remove` 在清理成功后删除服务登记。 |
 | `appnet pod create <pod>` | 管理员指定部署 UID，或部署用户经授权在自己拥有的 bridge 上创建。必须传入 `--bridge`，可选 `--ipv4`。 | 创建 rootless Pod，初始化 infra，自动接网并登记同名服务和固定 IPv4。 |
 | `appnet pod remove <service>` | 管理员或登记的部署用户永久删除 Pod。所有业务容器必须处于可移除状态。 | 删除 Pod 和该服务的 DNAT、域名、veth、接网记录与登记。阻止删除的业务成员会按名称和状态列出。 |
-| `appnet snat` | 管理员查询各 bridge 的出站规则。 | 只读输出容器子网、出口网卡、SNAT IPv4 和规则状态。 |
-| `appnet dnat add <service>` | 管理员以 root 权限发布本机已登记服务的 IPv4 端口。 | 持久记录映射，并使用 nftables 支持未排除的物理网卡入站流量及宿主机本地访问。 |
-| `appnet dnat list` | 管理员查询已登记的 IPv4 端口映射。 | 只读输出协议、宿主机端口、目标服务和地址、排除网卡及规则状态。 |
-| `appnet dnat remove` | 管理员按协议和宿主机端口撤回 Appnet 映射。 | 已撤回映射，后续启动时不会恢复该映射。 |
-| `appnet dnat apply` | 管理员或经精确授权的部署用户批量新增、替换和撤回 IPv4 映射。 | Appnet 校验整批请求，在需要变更时以一次 nftables 事务更新规则表。 |
+| `appnet snat` | 管理员和部署用户查询各 bridge 的出站规则。 | 只读输出容器子网、出口网卡、SNAT IPv4 和规则状态。 |
+| `appnet dnat add <service>` | 管理员或登记用户发布服务端口，部署用户受宿主机端口权限限制。 | 持久记录映射，并使用 nftables 支持未排除的物理网卡入站流量及宿主机本地访问。 |
+| `appnet dnat list` | 管理员和部署用户检查宿主机已登记的 IPv4 端口映射。 | 只读输出协议、宿主机端口、目标服务和地址、排除网卡及规则状态。 |
+| `appnet dnat remove` | 管理员或服务登记用户按协议和宿主机端口撤回 Appnet 映射。 | 已撤回映射，后续启动时不会恢复该映射。 |
+| `appnet dnat apply` | 管理员或服务登记用户批量新增、替换和撤回 IPv4 映射。 | Appnet 校验整批请求，在需要变更时以一次 nftables 事务更新规则表。 |
 | `appnet remove service <service>` | 管理员或服务登记的部署用户永久下线容器或 Pod。 | 删除 Podman 对象和该服务的 DNAT、域名、veth、接网记录与登记。 |
 | `appnet remove bridge <bridge>` | 管理员可删除已配置 bridge。获得授权的部署用户只能删除明确归属自己的 bridge，且上面的登记和接网记录都必须属于自己。 | 删除服务和 bridge，更新配置、NAT、隔离与 DNS。 |
-| `appnet status` | 管理员在部署后或排查故障时调用。可按本机项目或服务筛选。 | 以版本化 JSON 只读显示 bridge、容器和 Pod、接网、NAT、hosts、DNS 和套接字监听状态。 |
+| `appnet status` | 管理员和部署用户在部署后或排查故障时调用。可按本机项目或服务筛选。 | 以版本化 JSON 只读显示 bridge、容器和 Pod、接网、NAT、hosts、DNS 和套接字监听状态。 |
 | `appnet ip <service> [--member <name-or-id>]` | 管理员或已授权的服务登记用户为应用查询接网地址。 | 确认当前 veth 和固定 IPv4，输出一行 JSON。Pod 结果包含共享此地址的运行中业务成员，可按名称或完整容器 ID 选择。 |
-| `appnet list pod`、`appnet list service` | 管理员盘点本机登记的 Pod 或全部服务。 | 返回登记和已验证的接网 IPv4、域名及其 hosts 状态。 |
-| `appnet list bridge`、`appnet list project` | 管理员盘点本机已配置的 bridge 和已登记的项目。 | 返回 bridge 地址和已发布的服务域名，或项目及其服务清单。 |
-| `appnet list container [--pod <service>]` | 管理员查看独立容器和 Pod 业务成员。 | 返回容器运行状态、服务、项目、所属 Pod 和 bridge，以及可确认的接网 IPv4 和域名。 |
-| `appnet list dns`、`appnet list veth`、`appnet list snat` | 管理员盘点本机域名登记、运行时接网和 SNAT。 | 返回 hosts 记录对照、veth 对端与接网状态，或已登记的 SNAT 规则及安装状态。 |
+| `appnet list pod`、`appnet list service` | 列出调用者可见的 Pod 或服务。 | 返回登记和已验证的接网 IPv4、域名及其 hosts 状态。 |
+| `appnet list bridge`、`appnet list project` | 列出主机配置的 bridge 或调用者可见的项目。 | 返回 bridge 地址和已发布的服务域名，或项目及其服务清单。 |
+| `appnet list container [--pod <service>]` | 查看调用者可见的独立容器和 Pod 业务成员。 | 返回容器运行状态、服务、项目、所属 Pod 和 bridge，以及可确认的接网 IPv4 和域名。 |
+| `appnet list dns`、`appnet list veth`、`appnet list snat` | 盘点调用者可见的域名和 veth，或本机的 SNAT。 | 返回 hosts 记录对照、veth 对端与接网状态，或已登记的 SNAT 规则及安装状态。 |
 
 接网和清理的唯一位置参数 `<service>` 对应本机服务登记中的唯一标识。Cobra 提供 `--help`，各子命令通过 `RunE` 返回错误。成功退出码为 `0`，参数错误、权限错误及检查或操作失败返回非零退出码。错误信息包含失败环节，涉及容器时标记服务标识，供 systemd 写入 journal。等待超时和重试由 systemd 单元控制。
 
@@ -110,8 +110,8 @@ go build -o appnet .
 例如，默认 `br-app` 使用 `10.201.55.0/24` 时，可以再建一座 bridge。由管理员在试点服务器执行：
 
 ```sh
-sudo appnet config add-bridge br-backend --subnet 10.201.56.0/24 --gateway 10.201.56.1
-sudo appnet init --bridge br-backend
+sudo env -u SUDO_UID /usr/local/bin/appnet config add-bridge br-backend --subnet 10.201.56.0/24 --gateway 10.201.56.1
+sudo env -u SUDO_UID /usr/local/bin/appnet init --bridge br-backend
 sudo appnet check --bridge br-backend
 ```
 
@@ -143,7 +143,7 @@ sudo appnet check --bridge br-backend
 
 试点时选取可删除的容器、Pod 和 bridge，先停止并禁用可能自动重建这些服务的部署单元。Podman 操作按登记的 rootless UID 运行。独立容器和 Pod 都通过 Appnet 服务标识指定。Pod 移除包括其成员。系统命令和执行结果写入 stderr。 [Podman 容器删除](https://docs.podman.io/en/v5.4.2/markdown/podman-rm.1.html) [Podman Pod 删除](https://docs.podman.io/en/latest/markdown/podman-pod-rm.1.html)
 
-部署用户通过受限 sudo 入口执行 `sudo /usr/local/bin/appnet remove service <服务名>`，Appnet 按服务登记校验调用者 UID。需要让部署用户删除某座 bridge 时，由管理员在该 bridge 的 `[host]` 或 `[[bridges]]` 段设置 `owner_uid`，并在 sudoers 精确授权 `remove bridge <bridge>`。`owner_uid` 缺省或为 `0` 的 bridge 由管理员删除。设置了 `owner_uid` 的 bridge 上仍可能有其他用户的历史登记或接网记录，此时部署用户的删除请求会被拒绝。`detach` 适用于只清理自己服务的 veth 和接网状态。以下是管理员入口示例。
+部署用户通过 Appnet sudo 入口执行 `sudo /usr/local/bin/appnet remove service <服务名>`，Appnet 按服务登记校验调用者 UID。需要让部署用户删除某座 bridge 时，由管理员在该 bridge 的 `[host]` 或 `[[bridges]]` 段设置 `owner_uid`。`owner_uid` 缺省或为 `0` 的 bridge 由管理员删除。设置了 `owner_uid` 的 bridge 上仍可能有其他用户的历史登记或接网记录，此时部署用户的删除请求会被拒绝。`detach` 适用于只清理自己服务的 veth 和接网状态。以下是管理员入口示例。
 
 ```sh
 sudo env -u SUDO_UID /usr/local/bin/appnet remove service appnet-http-test
@@ -156,7 +156,7 @@ sudo env -u SUDO_UID /usr/local/bin/appnet remove bridge br-backend
 
 验收时以部署用户执行 `podman container exists` 或 `podman pod exists`，确认目标不存在。以管理员确认服务登记、`/etc/hosts`、`ip link`、`nft list table ip appnet_snat`、`nft list table ip appnet_dnat` 及 `ss -lntup 'sport = :53'` 的对应资源已清理。验证其他 bridge 上的服务和 DNS 仍可用，再重复执行删除命令并确认不会影响其他资源。出现中途失败时，修复日志报告的问题并重试同一命令。宿主机自管的独立出口策略路由按对应网络配置撤回。
 
-恢复 bridge 时，可核对命令打印的备份，确认可以覆盖后续变更后恢复 TOML 和解析文件，再运行 `sudo appnet init`。已删除的容器或 Pod 需要由原部署流程重新创建、登记和发布端口。
+恢复 bridge 时，可核对命令打印的备份，确认可以覆盖后续变更后恢复 TOML 和解析文件，再运行 `sudo env -u SUDO_UID /usr/local/bin/appnet init`。已删除的容器或 Pod 需要由原部署流程重新创建、登记和发布端口。
 
 ### 接网约定与验收
 
@@ -164,7 +164,7 @@ Appnet 串行校验和更新登记文件，并使用原子替换写入。首次�
 
 `attach` 使用以 `--network=none` 创建、已执行 `podman init` 且尚未启动的容器或 Pod infra。此时 `podman inspect` 报告 `initialized`、网络模式 `none` 以及大于 `0` 的 PID。Appnet 以登记的部署 UID 查询本机 Podman，校验目标和网络命名空间的归属，再通过已打开的描述符配置 `eth0`。`detach` 清理前要求目标已停止且 Podman 报告相关 PID 为 `0`，或目标已移除。Pod 接网时核对 Pod ID 和 infra 容器归属，清理时核对整组成员的状态。启动中断时先完成 Podman 清理，再清理 Appnet 网络。运行时归属记录存放在 `/run/appnet/attachments.json`，用于中断重试和识别旧 veth。
 
-首次登记和 `detach --remove` 使用管理员 root 入口。拥有完整 sudo 权限的管理员可用 `sudo env -u SUDO_UID /usr/local/bin/appnet attach demo --project example --owner-uid "$(id -u www)" --container-name demo` 首次登记试点服务并自动分配地址。可传入 `--ipv4` 指定固定地址，或传入 `--bridge` 选择额外 bridge。日常启停可在 sudoers 中按完整绝对路径和单个服务名分别授权 `attach demo` 与 `detach demo`，由 Appnet 核对调用者 UID。按归属委托永久下线时使用 `remove service`。
+首次登记和 `detach --remove` 使用管理员 root 入口。拥有完整 sudo 权限的管理员可用 `sudo env -u SUDO_UID /usr/local/bin/appnet attach demo --project example --owner-uid "$(id -u www)" --container-name demo` 首次登记试点服务并自动分配地址。可传入 `--ipv4` 指定固定地址，或传入 `--bridge` 选择额外 bridge。日常启停使用同一 Appnet sudo 入口执行 `attach demo` 或 `detach demo`，由 Appnet 核对调用者 UID。按归属委托永久下线时使用 `remove service`。
 
 成功时 stdout 只输出一行 `version: 1` 的 JSON 对象。公共字段为 `version`、`service`、`project`、`owner_uid`、`ipv4`、`attached` 和 `registration_removed`。单容器目标有 `container_name` 和可确认的 `container_id`。Pod 目标有 `pod_name`，已接网时还报告 `pod_id` 和 `infra_container_id`。可确认的接网信息另含 `bridge`、`cidr`、`gateway`、`host_interface` 和 `container_interface`。`detach` 中的这些可选字段指刚清理的接网，`ipv4` 仍表示登记中的固定地址。失败时返回非零退出码。`podman`、`ip` 和 `nsenter` 的执行命令、输出和退出状态以及 Appnet 诊断都写入 stderr。
 
@@ -174,7 +174,7 @@ Appnet 串行校验和更新登记文件，并使用原子替换写入。首次�
 
 `dnat apply` 支持可重复的 `--add` 和 `--remove`，每项传入 `服务:协议:宿主机端口:容器端口[:排除网卡...]`。协议为 `tcp` 或 `udp`。用 `--remove` 提供包含排除网卡的完整旧映射，再用同一协议和宿主机端口的 `--add` 提供新映射，即可替换已有发布。撤回已经不存在的映射或重试已经完成的替换时，原命令可以重复执行。同一列表内的重复协议和宿主机端口会使整批校验失败。
 
-部署用户在 sudoers 按完整命令和参数获得端口授权。Appnet 还会核对批次中各服务的登记 UID 与实际调用者一致。管理员可用 `sudo env -u SUDO_UID /usr/local/bin/appnet dnat apply …` 跨部署 UID 管理映射。
+部署用户通过 Appnet sudo 入口管理自己登记的服务映射。新增和替换映射时，部署用户可用的宿主机端口为 `1024–65535`，且对应协议的端口须空闲。多个服务之间修改映射时，Appnet 核对批次中各服务的实际登记 UID。管理员可用 `sudo env -u SUDO_UID /usr/local/bin/appnet dnat apply …` 跨部署 UID 管理映射。
 
 Appnet 持有登记锁直至整批应用完成。校验通过后保存待完成快照，应用 nftables 规则及回环设置，再原子发布 `dnat.toml`。重试原命令或由管理员运行 `appnet init` 可恢复待完成批次。恢复前，`dnat list` 和 `status` 会输出已提交的登记并报告 `dnat_pending`，修改映射、释放登记或删除 bridge 的入口会提示先完成恢复。
 
@@ -182,7 +182,7 @@ Appnet 持有登记锁直至整批应用完成。校验通过后保存待完成�
 
 ### NAT 规则列表
 
-在 Linux 宿主机上由管理员执行 `sudo appnet snat`、`sudo appnet list snat` 或 `sudo appnet dnat list`。两个 SNAT 入口输出相同的规则和状态。stdout 是一行 `version: 1` 的 JSON，系统命令和诊断写入 stderr。
+在 Linux 宿主机上，获授权的部署用户可执行 `sudo appnet snat`、`sudo appnet list snat` 或 `sudo appnet dnat list`。两个 SNAT 入口输出相同的规则和状态。stdout 是一行 `version: 1` 的 JSON，系统命令和诊断写入 stderr。
 
 - `snat` 在 `items` 中每座已配置 bridge 输出一条记录，包含子网、出口网卡、转换后的源 IPv4 和安装状态。
 - `dnat list` 按协议和宿主机端口列出已登记映射，保留暂未生效的映射。每项包含目标服务、容器 IPv4 和端口、排除网卡、规则状态和 `route_localnet`。
@@ -197,12 +197,12 @@ Appnet 持有登记锁直至整批应用完成。校验通过后保存待完成�
 
 ### 资源清单
 
-管理员在各 Linux 宿主机使用 `sudo appnet list <资源>` 查看本机的 Appnet 资源。
+部署用户通过 `sudo appnet list <资源>` 查看各 Linux 宿主机的 bridge、SNAT 和自己登记的工作负载。管理员在 root 会话中可查看全部登记。
 
 | 命令 | `items` 内容 |
 | --- | --- |
 | `list pod` | 登记到 Pod 的服务，包括 Podman 名称、项目、bridge 和 Pod 状态。 |
-| `list service` | 全部登记服务，包括独立容器和以 Pod 为单位登记的服务。 |
+| `list service` | 调用者可见的登记服务，包括独立容器和以 Pod 为单位登记的服务。 |
 | `list bridge` | 每座已配置的 bridge，包含 `subnet`、配置网关 `gateway`、实际地址数组 `ipv4` 及 `domains`。`domains` 列出该 bridge 上与登记 IPv4 一致的 Appnet hosts 记录。 |
 | `list project` | 本机登记涉及的项目，包含项目名称和服务名称数组 `services`。 |
 | `list container [--pod <service>]` | 已登记的独立容器和登记 Pod 内的业务成员，包含当前状态、所属服务、项目和 bridge。Pod 成员在确认共享已接通的网络后显示该 Pod 的 `ipv4`、`domain` 和 `domain_state`。停止的成员仍列在清单中。 |
@@ -216,7 +216,7 @@ stdout 输出一行带 `version`、`complete`、`items` 和 `issues` 的 JSON，
 
 ### 项目与服务状态
 
-`status` 是 Linux 宿主机上的只读命令，由管理员以 root 身份执行。同一项目分布在多台主机时，在各主机分别查询。
+`status` 是 Linux 宿主机上的只读命令，管理员和经 sudo 授权的部署用户均可使用。同一项目分布在多台主机时，在各主机分别查询。
 
 ```sh
 sudo appnet status
@@ -224,7 +224,7 @@ sudo appnet status appnet-http-test
 sudo appnet status --project appnet-test >appnet-status.json 2>appnet-status.log
 ```
 
-无参数时返回本机登记的所有服务，按项目和服务标识排序。单服务和 `--project` 互斥。这两个筛选只限制 `services` 和 `dnat` 列表，`host` 和 `bridges` 仍报告主机整体状态。Podman 查询以每项登记的 rootless UID 执行。
+无参数时返回调用者可见的登记服务，按项目和服务标识排序。管理员可查询所有服务，部署用户只查询登记在自己 UID 下的服务及对应 DNAT 项。单服务和 `--project` 互斥。这两个筛选只限制 `services` 和 `dnat` 列表，`host` 和 `bridges` 仍报告主机整体状态。Podman 查询以每项登记的 rootless UID 执行。
 
 参数通过命令行校验后，stdout 输出一行 `version: 1` 的 JSON。系统命令、命令结果和诊断写入 stderr。`issues` 中只有失败的组件与资源标识，详细原因在 stderr。
 
@@ -272,7 +272,7 @@ sudo appnet dnat add appnet-http-test --host-port 18000 --container-port 8000 \
   --exclude-interface eth1 --exclude-interface eno2
 ```
 
-Appnet 选择 Linux `/sys/class/net/<接口>/device` 对应物理设备的网卡，包括虚拟机看到的硬件网卡。`prerouting` 规则接收从未排除的物理网卡进入且发往宿主机 IPv4 的连接。宿主机本地通过 `output` 规则连接 `127.0.0.1` 或未排除物理网卡的 IPv4。排除全部物理网卡时，保留 `127.0.0.1` 的本机发布。新增物理网卡或变更地址后，运行 `sudo appnet init` 更新已登记映射的范围。
+Appnet 选择 Linux `/sys/class/net/<接口>/device` 对应物理设备的网卡，包括虚拟机看到的硬件网卡。`prerouting` 规则接收从未排除的物理网卡进入且发往宿主机 IPv4 的连接。宿主机本地通过 `output` 规则连接 `127.0.0.1` 或未排除物理网卡的 IPv4。排除全部物理网卡时，保留 `127.0.0.1` 的本机发布。新增物理网卡或变更地址后，运行 `sudo env -u SUDO_UID /usr/local/bin/appnet init` 更新已登记映射的范围。
 
 本机从回环地址访问容器时，Appnet 将发往容器的源地址转换为 bridge 网关，并在 Appnet bridge 启用 `route_localnet` 以接收回包。启用前先建立入站规则，丢弃从 bridge 收到、源或目的地址为 `127.0.0.0/8` 的报文。撤回最后一个映射时，先恢复 Appnet 改动的 bridge 路由设置，再撤回此规则。参考 [Linux IPv4 路由设置](https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html)。
 
@@ -296,7 +296,7 @@ Podman 原生 `--publish`（Quadlet `PublishPort=`）通过 Podman 管理的网�
 
 `appnet_snat` 表由 Appnet 的 `Managed by Appnet` 表注释标识。首次创建和配置变化使用单次 nftables 事务，已有规则符合配置时沿用。如果同名表缺少该标识，`init` 报告冲突。出站链优先级为 `101`，排在常规 `srcnat` 优先级 `100` 之后。宿主机已有 NAT 规则若先为连接建立映射，该连接沿用已有映射。宿主机防火墙负责通过 `FORWARD` 放行回程和出站流量。参考 [nftables 链与优先级](https://netfilter.org/projects/nftables/manpage.html#CHAINS) 和 [nftables NAT 行为](https://wiki.nftables.org/wiki-nftables/index.php/Performing_Network_Address_Translation_(NAT))。
 
-试点时由管理员运行 `sudo appnet init` 和 `sudo nft list table ip appnet_snat`，确认每个子网都匹配正确的网卡和源 IPv4。由部署用户从各 bridge 发起新的 IPv4 连接，例如 `podman exec appnet-http-test curl -4 --max-time 15 https://www.baidu.com/`。若流量命中 Appnet 的 SNAT，对应规则计数会增加，出口网卡抓包可看到源地址为该 bridge 的 `lan_address`。重复运行 `init` 应沿用规则和计数。恢复旧版 Appnet 后，可由管理员确认表注释并运行 `sudo nft delete table ip appnet_snat` 撤回该表。
+试点时由管理员运行 `sudo env -u SUDO_UID /usr/local/bin/appnet init` 和 `sudo nft list table ip appnet_snat`，确认每个子网都匹配正确的网卡和源 IPv4。由部署用户从各 bridge 发起新的 IPv4 连接，例如 `podman exec appnet-http-test curl -4 --max-time 15 https://www.baidu.com/`。若流量命中 Appnet 的 SNAT，对应规则计数会增加，出口网卡抓包可看到源地址为该 bridge 的 `lan_address`。重复运行 `init` 应沿用规则和计数。恢复旧版 Appnet 后，可由管理员确认表注释并运行 `sudo nft delete table ip appnet_snat` 撤回该表。
 
 MySQL、持久化 Redis 的地址固定到实际承载数据的实例。使用现有内网 DNS 或应用配置记录这些地址和端口。
 
@@ -307,9 +307,9 @@ MySQL、持久化 Redis 的地址固定到实际承载数据的实例。使用�
 例如，`br-backend` 使用 `10.201.56.0/24`，宿主机的 `eth1` 已配置 `192.168.60.20/24`，上游网关为 `192.168.60.1`。新建时可用以下命令。如果 `br-backend` 已登记，在对应 `[[bridges]]` 中加入 `lan_interface = "eth1"` 和 `lan_address = "192.168.60.20"`，再执行 `init`。
 
 ```sh
-sudo appnet config add-bridge br-backend --subnet 10.201.56.0/24 \
+sudo env -u SUDO_UID /usr/local/bin/appnet config add-bridge br-backend --subnet 10.201.56.0/24 \
   --gateway 10.201.56.1 --lan-interface eth1 --lan-address 192.168.60.20
-sudo appnet init --bridge br-backend
+sudo env -u SUDO_UID /usr/local/bin/appnet init --bridge br-backend
 sudo appnet check --bridge br-backend
 ```
 
@@ -326,7 +326,7 @@ sudo ip -4 route get 1.1.1.1 from 10.201.56.20 iif br-backend
 
 把查询目标和源地址换成实际服务地址和容器固定 IP，预期结果包含 `dev eth1`。由部署用户发起新连接，管理员核对 SNAT 计数和出口抓包。启用了 DNAT 的服务也应从实际客户端所在网络分别验证入站和回程。若强制 `eth1` 出站，其他网卡接到的 DNAT 连接可能无法正常回程，可按实际路由限制 DNAT 入站接口，或由宿主机配置回程路由。 [Linux 反向路径检查](https://docs.kernel.org/networking/ip-sysctl.html)
 
-确认后，通过宿主机的网络管理工具持久化路由表和策略规则。开机时由该工具恢复选路，`appnet init` 恢复 SNAT。若需撤回，删除相应的持久配置和试点规则，将 `[[bridges]]` 中两个出口字段一并删除，再执行 `sudo appnet init` 恢复默认出口的 SNAT。
+确认后，通过宿主机的网络管理工具持久化路由表和策略规则。开机时由该工具恢复选路，`appnet init` 恢复 SNAT。若需撤回，删除相应的持久配置和试点规则，将 `[[bridges]]` 中两个出口字段一并删除，再执行 `sudo env -u SUDO_UID /usr/local/bin/appnet init` 恢复默认出口的 SNAT。
 
 ```sh
 sudo ip -4 rule del priority 12001 from 10.201.56.0/24 iif br-backend lookup 201
@@ -348,13 +348,13 @@ sudo ip -4 route del 192.168.60.0/24 dev eth1 scope link table 201
 
 在试点主机运行 `sudo appnet check`，可只读验证生效配置、内网网卡和地址、bridge 归属和启用状态、网关、直连路由、子网冲突以及 IPv4 转发。使用配置命令默认生成的文件时，需要对应的读取权限。查询命令和结果写入标准错误。条件齐备时，标准输出显示 `Host network is ready`，退出码为 `0`。条件缺失或冲突时，命令说明原因并返回非零退出码。尚未接入 veth 的空 bridge 可以通过检查。
 
-验收时先记录目标主机的转发状态，以普通用户运行 `go test ./...`，再由管理员在试点主机运行 `sudo appnet init`。成功时应出现 `Host network is ready`，并能查到配置指定的网关、对应的直连路由和 `net.ipv4.ip_forward=1`。再次运行应只有查询命令。若需回滚试点，先停止使用该 bridge 的容器和自动初始化单元，只删除本次试点创建的 bridge，再根据先前记录及其他业务依赖恢复转发设置。修改 `net.ipv4.ip_forward` 会重置部分 IPv4 内核参数，恢复时同时核对宿主机现有的 sysctl 配置。参考 [IPv4 转发设置](https://docs.kernel.org/networking/ip-sysctl.html)。
+验收时先记录目标主机的转发状态，以普通用户运行 `go test ./...`，再由管理员在试点主机运行 `sudo env -u SUDO_UID /usr/local/bin/appnet init`。成功时应出现 `Host network is ready`，并能查到配置指定的网关、对应的直连路由和 `net.ipv4.ip_forward=1`。再次运行应只有查询命令。若需回滚试点，先停止使用该 bridge 的容器和自动初始化单元，只删除本次试点创建的 bridge，再根据先前记录及其他业务依赖恢复转发设置。修改 `net.ipv4.ip_forward` 会重置部分 IPv4 内核参数，恢复时同时核对宿主机现有的 sysctl 配置。参考 [IPv4 转发设置](https://docs.kernel.org/networking/ip-sysctl.html)。
 
-管理员运行 `sudo appnet install service`，创建权限为 `0644` 的 `/etc/systemd/system/appnet.service`。生成的 unit 默认运行 `/usr/local/bin/appnet init`。如果二进制文件安装在其他由 root 管理的位置，先修改 unit 的 `ExecStart`，再按命令打印的步骤校验配置、重新加载 unit、启用并启动服务、查看状态和日志。`systemctl` 和 `journalctl` 均由管理员手动执行。需要撤回开机启动时，运行 `sudo systemctl disable --now appnet.service`。
+管理员运行 `sudo env -u SUDO_UID /usr/local/bin/appnet install service`，创建权限为 `0644` 的 `/etc/systemd/system/appnet.service`。生成的 unit 默认运行 `/usr/local/bin/appnet init`。如果二进制文件安装在其他由 root 管理的位置，先修改 unit 的 `ExecStart`，再按命令打印的步骤校验配置、重新加载 unit、启用并启动服务、查看状态和日志。`systemctl` 和 `journalctl` 均由管理员手动执行。需要撤回开机启动时，运行 `sudo systemctl disable --now appnet.service`。
 
 系统启动时，unit 在 `network-online.target` 之后执行 `appnet init`。默认 unit 同时声明 `After=nftables.service`，如果 nftables 服务参与启动，先加载宿主机规则再建立 Appnet 的 SNAT 表。已安装旧 unit 且用 `nftables.service` 加载防火墙的主机，可通过 `sudo systemctl edit appnet.service` 在 `[Unit]` 中补充 `After=nftables.service`。unit 使用 `Type=oneshot` 和 `RemainAfterExit=yes` 表示初始化成功，失败时按间隔重试。就绪只依赖本机，另一台主机或数据库暂时离线时，本机容器仍能启动。参考 [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)。
 
-`appnet init` 从宿主机配置和映射登记恢复 SNAT 与 DNAT。放行规则由现有防火墙加载并持久化。`flush ruleset` 会一并移除回环防护和 bridge 隔离。使用这种方式重载防火墙前，先临时关闭 Appnet bridge 的 `route_localnet`。多 bridge 部署应在重载期间停止相关容器，或在同一批规则中保留隔离。重载后执行 `sudo appnet init`，由 Appnet 恢复隔离、NAT 和本机转发。验收包括防火墙重载后的隔离与转发，以及 SSH 等宿主机服务仍可访问。
+`appnet init` 从宿主机配置和映射登记恢复 SNAT 与 DNAT。放行规则由现有防火墙加载并持久化。`flush ruleset` 会一并移除回环防护和 bridge 隔离。使用这种方式重载防火墙前，先临时关闭 Appnet bridge 的 `route_localnet`。多 bridge 部署应在重载期间停止相关容器，或在同一批规则中保留隔离。重载后执行 `sudo env -u SUDO_UID /usr/local/bin/appnet init`，由 Appnet 恢复隔离、NAT 和本机转发。验收包括防火墙重载后的隔离与转发，以及 SSH 等宿主机服务仍可访问。
 
 ### 容器 DNS
 
@@ -366,7 +366,7 @@ sudo ip -4 route del 192.168.60.0/24 dev eth1 scope link table 201
 
 新登记的服务名需能组成 DNS 主机名。每段最多 63 个字符，由 ASCII 字母、数字和段内连字符组成，允许以点分段。旧登记中不符合要求的服务仍可接网，并在 stderr 提示未发布域名。若管理员条目或另一服务已使用同名域名，`attach` 报告冲突并保留原条目。此功能在 `/etc/hosts` 是可原子替换的 root 所有普通文件时使用。
 
-由管理员在试点主机运行 `sudo appnet init`，使用 `sudo ss -lntup 'sport = :53'` 确认网关地址上同时有 UDP 和 TCP 监听，然后从已接网的容器查询实际业务域名。再次运行 `sudo appnet init`，预期日志中没有 DNS 服务重启命令。已启用 `appnet.service` 的试点主机在计划重启后，应恢复同一网关的监听和容器解析。如需撤回自动配置，先停用调用该功能的自动初始化，删除 `/etc/systemd/resolved.conf.d/60-appnet-dns.conf` 并手动重启 `systemd-resolved`。容器改用其他可达的 DNS 地址后重新验证解析。
+由管理员在试点主机运行 `sudo env -u SUDO_UID /usr/local/bin/appnet init`，使用 `sudo ss -lntup 'sport = :53'` 确认网关地址上同时有 UDP 和 TCP 监听，然后从已接网的容器查询实际业务域名。再次运行 `sudo env -u SUDO_UID /usr/local/bin/appnet init`，预期日志中没有 DNS 服务重启命令。已启用 `appnet.service` 的试点主机在计划重启后，应恢复同一网关的监听和容器解析。如需撤回自动配置，先停用调用该功能的自动初始化，删除 `/etc/systemd/resolved.conf.d/60-appnet-dns.conf` 并手动重启 `systemd-resolved`。容器改用其他可达的 DNS 地址后重新验证解析。
 
 验证服务记录时，以原部署用户重建或重新启动测试容器并按正常流程执行 `attach`。在宿主机上运行 `dig @10.201.55.1 appnet-http-test.internal A +short`，预期返回 `10.201.55.20`。停止容器并执行 `detach` 后，再查询时应不再返回该 Appnet 地址。回滚到不维护 hosts 的旧版二进制前，先使用新版 `detach` 清理测试记录，或由管理员删除相应的 `# Appnet managed service` 行。
 
@@ -427,7 +427,8 @@ curl --connect-timeout 5 http://127.0.0.1:18001/
 
 - `/etc/appnet/config.toml` 由 root 管理。`[host]` 记录 bridge、子网、网关、内网网卡和地址，以及可选的接口组号和 veth 命名前缀。使用独立的 Viper 实例读取固定路径并用 `UnmarshalExact` 拒绝未知字段。`config validate` 仅校验宿主机配置。参考 [Viper UnmarshalExact](https://pkg.go.dev/github.com/spf13/viper#Viper.UnmarshalExact)。
 - `/var/lib/appnet/services.toml` 由 Appnet 以 root 身份维护，文件权限为 `0600`，使用独立的格式版本 `version = 1`。部署时校验固定 IP 属于宿主机容器子网，并检查地址和容器身份冲突。新增端口发布时，由管理员核对宿主机监听和已有映射。
-- `appnet init` 只由管理员或 root 系统单元执行。首版可通过 `sudoers` 按命令及服务标识授权 `attach` 和 `detach`。特权入口核对实际调用方 UID、容器身份和当前 netns，明确排除宿主机 netns。接网使用已验证并打开的 netns 句柄，操作限于配置中的 bridge 和本服务拥有的 veth。
+- 为部署账号在 sudoers 中按 Appnet 二进制路径授权一次，通过 sudo 的 `SUDO_UID` 识别调用者。宿主机配置写入、`init`、`install service`、手工首次登记和 `detach --remove` 使用管理员 root 入口。接网校验容器身份和 netns，操作使用已验证的命名空间句柄。 [统一 sudo 授权](OPERATIONS.md#61-配置受限-sudo)
+- 资源清单中的服务、项目、Pod、容器、veth 和域名记录按部署 UID 展示。为部署检查保留全机 bridge 与 NAT 盘点。诊断可能包含宿主机接口和 Appnet NAT 规则。
 - 清理前根据 `/run/appnet/` 的记录和当前系统状态重新校验资源归属，避免旧容器的清理操作影响新容器。
 - 同一部署 UID 下的容器视为同一信任域。试点容器按业务需要削减权限，尤其是 `CAP_NET_ADMIN` 和 `CAP_NET_RAW`。宿主机服务和跨主机流量通过现有防火墙限制来源和端口。
 

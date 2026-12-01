@@ -20,12 +20,13 @@
 - `pod create <pod>` 必须指定 `--bridge`，以部署 UID 创建共享网络的 rootless Pod，初始化 infra 并自动接网、登记同名 Appnet 服务。管理员入口传入 `--owner-uid`。部署用户经受限 sudo 入口只能以自己的 UID 在明确归属自己的 bridge 上创建 Pod。`pod remove <service>` 由管理员或登记 UID 调用，沿用永久下线清理流程。所有 Pod 删除入口均拒绝仍有运行、暂停或正在停止的业务成员的 Pod，并列出阻止删除的容器。成功结果为版本化 JSON，系统命令和诊断写入 stderr。
 - `remove service` 允许管理员和该服务的登记 UID 调用，撤回 DNAT，以登记 UID 删除 Podman 容器或整个 Pod，并清理 hosts、veth 和登记。`remove bridge` 仅接受配置文件中的目标，管理员可删除任一已配置 bridge。部署用户只能删除明确配置了自己 `owner_uid` 的 bridge，且目标上所有登记和运行时接网记录均须属于自己。`owner_uid` 由管理员设置，默认及额外 bridge 各自配置。级联删除前核对接口和端口归属，先备份再清理，成功后发布新配置。默认 bridge 删除后保留 `[host]` 共享设置并记录 `bridge_disabled = true`，支持零 bridge，剩余服务沿用原 bridge。使用登记锁保证操作可串行重试。
 - `attach` 和 `detach` 成功时在 stdout 输出一行版本化的 JSON 网络信息。系统命令、命令执行结果和诊断写入 stderr。
-- `dnat add <service>` 和 `dnat remove` 由 root 管理 IPv4 端口发布，使用独立的 nftables 表及 `/var/lib/appnet/dnat.toml` 持久登记。目标为已登记服务的固定 IPv4。默认接收物理设备网卡的入站连接，可排除指定接口。宿主机本地可通过 `127.0.0.1` 和未排除网卡的 IPv4 访问。仅在安装回环地址防护后，才允许在 Appnet bridge 上路由本机回环连接。登记更新与服务移除共用锁。执行 `detach --remove` 前需手动撤回相关映射。
-- `snat` 与 `dnat list` 由管理员在 Linux 宿主机上只读查询 Appnet 的规则及安装状态。stdout 输出一行版本化 JSON，系统命令和诊断写入 stderr。查询部分失败仍输出可用结果并返回非零退出码。
-- `status` 由管理员在 Linux 宿主机上执行，只读查询。无参数列出全部登记服务。`--project <project>` 和 `status <service>` 仅筛选服务及对应 DNAT，主机和 bridge 状态始终完整查询。报告 bridge、容器和 Pod、接网、SNAT、DNAT、hosts、解析文件及宿主机和服务的实际端口监听。stdout 输出一行版本化 JSON，系统命令和诊断写入 stderr。查询部分失败仍输出可用结果并返回非零退出码。保留已停止或尚未创建的服务，区分状态异常与查询失败。
+- `dnat add <service>`、`dnat remove` 和 `dnat apply` 由管理员或对应服务的登记 UID 管理 IPv4 端口发布，使用独立的 nftables 表及 `/var/lib/appnet/dnat.toml` 持久登记。部署账号新增或替换映射须使用 `1024–65535` 内的空闲宿主机端口。目标为已登记服务的固定 IPv4。默认接收物理设备网卡的入站连接，可排除指定接口。宿主机本地可通过 `127.0.0.1` 和未排除网卡的 IPv4 访问。仅在安装回环地址防护后，才允许在 Appnet bridge 上路由本机回环连接。登记更新与服务移除共用锁。执行 `detach --remove` 前需手动撤回相关映射。
+- `snat` 与 `dnat list` 在 Linux 宿主机上为管理员和获授权部署账号提供宿主机级只读查询，以便核对出口配置和端口占用。stdout 输出一行版本化 JSON，系统命令和诊断写入 stderr。查询部分失败仍输出可用结果并返回非零退出码。
+- `status` 在 Linux 宿主机上只读查询。管理员可查看全部服务，部署账号可查看自己登记的服务及对应 DNAT。`--project <project>` 和 `status <service>` 仅筛选服务及对应 DNAT，主机和 bridge 状态始终完整查询。报告 bridge、容器和 Pod、接网、SNAT、DNAT、hosts、解析文件及宿主机和服务的实际端口监听。stdout 输出一行版本化 JSON，系统命令和诊断写入 stderr。查询部分失败仍输出可用结果并返回非零退出码。保留已停止或尚未创建的服务，区分状态异常与查询失败。
 - `ip <service> [--member <name-or-id>]` 由管理员或登记 UID 经受限 sudo 入口只读查询。核对当前 veth 对端、网络命名空间和固定 IPv4 后在 stdout 输出一行版本化 JSON。Pod 结果列出运行中且共享该接网的业务成员及其 IPv4。未接网、指定成员不可用或查询失败时返回非零退出码，诊断写入 stderr。
-- `list pod`、`list bridge`、`list service`、`list project`、`list container`、`list dns`、`list veth` 和 `list snat` 由管理员在 Linux 上只读盘点本机 Appnet 资源。Pod 和服务显示登记 IPv4、已验证的接网 IPv4、对应域名和 hosts 记录状态。Bridge 显示配置子网、网关、实际 IPv4 和归属该 bridge 的已发布服务域名。项目按本机服务登记归组。容器清单逐个显示独立容器和 Pod 业务成员，`--pod` 按 Pod 服务标识筛选。DNS 对照服务登记和 Appnet 管理的 hosts 记录。veth 按运行时接网记录显示接口和状态。`list snat` 复用 `snat`。stdout 输出一行版本化 JSON，系统命令和诊断写入 stderr。查询部分失败保留可用结果并返回非零退出码。
-- 把特权操作限定在授权的服务和资源内。核对实际调用方 UID、容器身份及当前 netns，操作经过验证的 netns 句柄。日常接网和清理只接受已授权的服务标识。登记参数和 `--remove` 仅供管理员入口使用。
+- `list pod`、`list bridge`、`list service`、`list project`、`list container`、`list dns`、`list veth` 和 `list snat` 在 Linux 上只读盘点本机 Appnet 资源。管理员可查全部登记，部署账号的工作负载、服务域名和 veth 按 UID 筛选。Pod 和服务显示登记 IPv4、已验证的接网 IPv4、对应域名和 hosts 记录状态。Bridge 显示配置子网、网关、实际 IPv4 和归属该 bridge 的已发布服务域名。项目按本机服务登记归组。容器清单逐个显示独立容器和 Pod 业务成员，`--pod` 按 Pod 服务标识筛选。DNS 对照服务登记和 Appnet 管理的 hosts 记录。veth 按运行时接网记录显示接口和状态。`list snat` 复用 `snat`。stdout 输出一行版本化 JSON，系统命令和诊断写入 stderr。查询部分失败保留可用结果并返回非零退出码。
+- 部署账号通过按 root 管理的二进制路径授权一次的 sudo 入口调用 Appnet。保持 `NOSETENV` 和受控的命令环境，由 sudo 提供 `SUDO_UID`。权限按调用方 UID 和资源归属判断。配置生成和写入、`init`、`install service`、首次手工登记及 `detach --remove` 使用管理员 root 入口。带候选路径的 `config validate` 以调用者自身权限运行。系统子进程使用固定的系统路径和受控的环境。
+- 把特权操作限定在授权的服务和资源内。核对实际调用方 UID、容器身份及当前 netns，操作经过验证的 netns 句柄。部署账号的工作负载、域名、项目、veth 清单按 UID 过滤。宿主机、bridge、SNAT 和端口占用的只读诊断可供部署检查。
 
 ## 命令执行与测试
 

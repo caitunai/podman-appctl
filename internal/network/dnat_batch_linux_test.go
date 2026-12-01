@@ -72,6 +72,29 @@ func TestDNATBatchRejectsConflictsAndUnauthorizedMappings(t *testing.T) {
 	}
 }
 
+func TestDelegatedDNATChecksHostPortsBeforePublishing(t *testing.T) {
+	privileged := DNATForward{Service: "web", Protocol: "tcp", HostPort: 443, ContainerPort: 8443}
+	desired := map[forwardPort]DNATForward{privileged.key(): privileged}
+	if err := checkDelegatedDNATPorts(t.Context(), expectCommands(t, nil), 1000, nil, desired); err == nil {
+		t.Fatal("delegated caller was allowed to claim a privileged port")
+	}
+	if err := checkDelegatedDNATPorts(t.Context(), expectCommands(t, nil), 0, nil, desired); err != nil {
+		t.Fatalf("administrator port was rejected: %v", err)
+	}
+	if err := checkDelegatedDNATPorts(t.Context(), expectCommands(t, nil), 1000, desired, desired); err != nil {
+		t.Fatalf("idempotent retry of an existing mapping was rejected: %v", err)
+	}
+	forward := DNATForward{Service: "web", Protocol: "tcp", HostPort: 18080, ContainerPort: 8080}
+	commands := []expectedCommand{{invocation: "ss -H -lntu", output: "tcp LISTEN 0 4096 [::]:18080 [::]:*\n"}}
+	if err := checkDelegatedDNATPorts(t.Context(), expectCommands(t, commands), 1000, nil, map[forwardPort]DNATForward{forward.key(): forward}); err == nil {
+		t.Fatal("delegated caller was allowed to redirect an occupied host port")
+	}
+	forward.Protocol = "udp"
+	if err := checkDelegatedDNATPorts(t.Context(), expectCommands(t, commands), 1000, nil, map[forwardPort]DNATForward{forward.key(): forward}); err != nil {
+		t.Fatalf("available UDP port was rejected: %v", err)
+	}
+}
+
 func TestDNATBatchRecoveryKeepsOldRegistryUntilRulesSucceed(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root-owned registry files")

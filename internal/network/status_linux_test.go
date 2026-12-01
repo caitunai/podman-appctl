@@ -71,6 +71,22 @@ func TestStatusProjectServiceOrder(t *testing.T) {
 	}
 }
 
+func TestDelegatedStatusOnlySelectsServicesOwnedByCaller(t *testing.T) {
+	entries := map[string]Registration{
+		"own": {Project: "shared", OwnerUID: 1000}, "other": {Project: "shared", OwnerUID: 1001},
+	}
+	visible := visibleRegistrations(1000, entries)
+	if got := selectStatusServices(visible, StatusFilter{Project: "shared"}); !slices.Equal(got, []string{"own"}) {
+		t.Fatalf("visible project services = %v", got)
+	}
+	if got := selectStatusServices(visible, StatusFilter{Service: "other"}); len(got) != 0 {
+		t.Fatalf("delegated caller selected another UID's service: %v", got)
+	}
+	if got := selectStatusServices(visibleRegistrations(0, entries), StatusFilter{}); !slices.Equal(got, []string{"other", "own"}) {
+		t.Fatalf("administrator services = %v", got)
+	}
+}
+
 func TestStatusDistinguishesIPv4ListenersFromLoopbackAndIPv6(t *testing.T) {
 	const listing = `udp UNCONN 0 0 192.0.2.4:8000 0.0.0.0:*
 tcp LISTEN 0 4096 127.0.0.1:8001 0.0.0.0:*

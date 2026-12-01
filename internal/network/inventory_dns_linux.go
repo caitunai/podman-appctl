@@ -4,17 +4,19 @@ import (
 	"cmp"
 	"context"
 	"io"
+	"maps"
 	"net/netip"
-	"os"
 	"slices"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // ListDNS reports expected and observed Appnet hosts records.
 func ListDNS(_ context.Context, log io.Writer) (Inventory[DNSListEntry], error) {
-	if os.Geteuid() != 0 {
-		return inventoryFailure[DNSListEntry]("authorization", errInventoryRoot)
+	caller, err := identity.PrivilegedUID()
+	if err != nil {
+		return inventoryFailure[DNSListEntry]("authorization", err)
 	}
 	store, err := openStatusStore(registryDirectory, runtimeDirectory)
 	if err != nil {
@@ -28,16 +30,23 @@ func ListDNS(_ context.Context, log io.Writer) (Inventory[DNSListEntry], error) 
 	}
 	var networks config.HostNetworks
 	var configErr error
-	if len(store.entries) != 0 {
+	entries := visibleRegistrations(caller, store.entries)
+	if len(entries) != 0 {
 		networks, configErr = config.LoadNetworks()
 		if configErr != nil {
 			query.issue("config", "", configErr)
 		}
 	}
-	items := dnsListEntries(store.entries, managed, hostsErr == nil)
+	if caller != 0 {
+		maps.DeleteFunc(managed, func(service string, _ []netip.Addr) bool {
+			_, visible := entries[service]
+			return !visible
+		})
+	}
+	items := dnsListEntries(entries, managed, hostsErr == nil)
 	for i := range items {
 		item := &items[i]
-		if entry, registered := store.entries[item.Service]; registered {
+		if entry, registered := entries[item.Service]; registered {
 			item.Bridge = query.inventoryBridge(item.Service, entry, store.attachments[item.Service], networks, configErr == nil)
 		}
 	}

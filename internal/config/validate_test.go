@@ -16,6 +16,16 @@ lan_interface = "ens18"
 lan_address = "172.17.37.116"
 `
 
+func TestValidateRejectsCandidateFromDelegatedSudo(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires a root process to simulate delegated sudo")
+	}
+	t.Setenv("SUDO_UID", "1000")
+	if err := Validate(filepath.Join(t.TempDir(), "candidate.toml")); err == nil || !strings.Contains(err.Error(), "without sudo") {
+		t.Fatalf("expected delegated validation to be rejected before opening the file, got %v", err)
+	}
+}
+
 func TestValidateHostFile(t *testing.T) {
 	tests := []struct {
 		name     string

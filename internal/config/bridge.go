@@ -9,12 +9,13 @@ import (
 	"time"
 
 	"github.com/caitunai/appnet/internal/atomicfile"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // AddBridge adds a bridge definition and its container resolver configuration.
 func AddBridge(name, subnet, gateway, lanInterface, lanAddress string) (Result, error) {
-	if os.Geteuid() != 0 {
-		return Result{}, errors.New("adding a bridge configuration requires root")
+	if err := identity.RequireAdministrator("adding a bridge configuration"); err != nil {
+		return Result{}, err
 	}
 	return addBridge(DefaultPath, bridgeSettings{
 		Bridge: name, Subnet: subnet, Gateway: gateway, LANInterface: lanInterface, LANAddress: lanAddress,

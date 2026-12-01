@@ -9,11 +9,12 @@ import (
 	"slices"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // ApplyDNATBatch validates and installs an authorized batch of IPv4 port mapping changes.
 func ApplyDNATBatch(ctx context.Context, log io.Writer, batch DNATBatch) (DNATBatchResult, error) {
-	caller, err := serviceCaller()
+	caller, err := identity.PrivilegedUID()
 	if err != nil {
 		return DNATBatchResult{}, err
 	}
@@ -46,6 +47,9 @@ func ApplyDNATBatch(ctx context.Context, log io.Writer, batch DNATBatch) (DNATBa
 		}
 	}
 	run := loggedCommands(log)
+	if err := checkDelegatedDNATPorts(ctx, run, caller, current, next); err != nil {
+		return DNATBatchResult{}, err
+	}
 	plan, err := resolveDNATUpdate(ctx, run, networks, store.entries, next, batch.Add)
 	if err != nil {
 		return DNATBatchResult{}, err
@@ -62,6 +66,40 @@ func ApplyDNATBatch(ctx context.Context, log io.Writer, batch DNATBatch) (DNATBa
 		}
 	}
 	return result, store.finishDNATBatch(ctx, run, plan)
+}
+
+func checkDelegatedDNATPorts(ctx context.Context, run commandRunner, caller uint32, current, desired map[forwardPort]DNATForward) error {
+	if caller == 0 {
+		return nil
+	}
+	changed := make(map[forwardPort]struct{})
+	for port, forward := range desired {
+		if existing, found := current[port]; found && sameDNATForward(existing, forward) {
+			continue
+		}
+		if port.port < 1024 {
+			return fmt.Errorf("publishing privileged host port %s requires the administrator root entry point", port)
+		}
+		changed[port] = struct{}{}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	output, err := run(ctx, "ss", "-H", "-lntu")
+	if err != nil {
+		return fmt.Errorf("check host port availability: %w", err)
+	}
+	sockets, err := parseStatusSockets(output)
+	if err != nil {
+		return fmt.Errorf("check host port availability: %w", err)
+	}
+	for _, socket := range sockets.Items {
+		key := forwardPort{protocol: socket.Protocol, port: socket.Port}
+		if _, conflict := changed[key]; conflict {
+			return fmt.Errorf("host port %s is already in use by a host listener", key)
+		}
+	}
+	return nil
 }
 
 func resolveDNATUpdate(ctx context.Context, run commandRunner, networks config.HostNetworks, entries map[string]Registration, next map[forwardPort]DNATForward, additions []DNATForward) (dnatPlan, error) {

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 const dnatLoopbackAddress = "127.0.0.1"
@@ -31,8 +32,9 @@ type dnatPlan struct {
 
 // AddDNAT saves and applies an IPv4 port mapping to a registered service.
 func AddDNAT(ctx context.Context, log io.Writer, forward DNATForward) error {
-	if os.Geteuid() != 0 {
-		return errors.New("configuring DNAT requires root")
+	caller, err := identity.PrivilegedUID()
+	if err != nil {
+		return err
 	}
 	if err := forward.validate(); err != nil {
 		return err
@@ -49,23 +51,29 @@ func AddDNAT(ctx context.Context, log io.Writer, forward DNATForward) error {
 	if err != nil {
 		return err
 	}
+	entry, registered := store.entries[forward.Service]
+	if !registered {
+		return fmt.Errorf("DNAT mapping %s refers to unregistered service %q", forward.key(), forward.Service)
+	}
+	if err := authorizeService(caller, forward.Service, entry); err != nil {
+		return err
+	}
 	previous, exists := forwards[forward.key()]
 	if exists && !sameDNATForward(previous, forward) {
 		return fmt.Errorf("host port %s is already registered, remove the existing DNAT mapping first", forward.key())
+	}
+	run := loggedCommands(log)
+	if err := checkDelegatedDNATPorts(ctx, run, caller, forwards, map[forwardPort]DNATForward{forward.key(): forward}); err != nil {
+		return err
 	}
 	networks, err := config.LoadNetworks()
 	if err != nil {
 		return err
 	}
-	entry, registered := store.entries[forward.Service]
-	if !registered {
-		return fmt.Errorf("DNAT mapping %s refers to unregistered service %q", forward.key(), forward.Service)
-	}
 	host, err := networks.Bridge(entry.BridgeName)
 	if err != nil {
 		return err
 	}
-	run := loggedCommands(log)
 	if err := check(ctx, host, run); err != nil {
 		return err
 	}
@@ -94,8 +102,9 @@ func AddDNAT(ctx context.Context, log io.Writer, forward DNATForward) error {
 
 // RemoveDNAT withdraws an IPv4 host port mapping.
 func RemoveDNAT(ctx context.Context, log io.Writer, protocol string, port uint16) error {
-	if os.Geteuid() != 0 {
-		return errors.New("removing DNAT requires root")
+	caller, err := identity.PrivilegedUID()
+	if err != nil {
+		return err
 	}
 	key := forwardPort{protocol: protocol, port: port}
 	if err := key.validate(); err != nil {
@@ -113,8 +122,12 @@ func RemoveDNAT(ctx context.Context, log io.Writer, protocol string, port uint16
 	if err != nil {
 		return err
 	}
-	if _, exists := forwards[key]; !exists {
+	forward, exists := forwards[key]
+	if !exists {
 		return nil
+	}
+	if err := authorizeService(caller, forward.Service, store.entries[forward.Service]); err != nil {
+		return err
 	}
 	delete(forwards, key)
 	var plan dnatPlan

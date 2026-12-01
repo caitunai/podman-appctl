@@ -18,10 +18,14 @@ func newConfigValidateCommand() *cobra.Command {
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			path := config.DefaultPath
+			var err error
 			if len(args) == 1 {
 				path = args[0]
+				err = config.Validate(path)
+			} else {
+				_, err = config.LoadNetworks()
 			}
-			if err := config.Validate(path); err != nil {
+			if err != nil {
 				return err
 			}
 			if _, err := fmt.Fprintln(command.OutOrStdout(), "Configuration is valid at", path); err != nil {

@@ -18,14 +18,7 @@ type serviceCommands struct {
 }
 
 func (commands serviceCommands) host(ctx context.Context, name string, args ...string) ([]byte, error) {
-	path, err := systemProgram(name)
-	if err != nil {
-		return nil, err
-	}
-	command := exec.CommandContext(ctx, path, args...)
-	command.Env = []string{"PATH=" + hostCommandPath, "LANG=C"}
-	command.Dir = "/"
-	return runProcess(commands.log, command)
+	return runCommand(ctx, commands.log, name, args...)
 }
 
 func (commands serviceCommands) ipWithNamespace(ctx context.Context, ns *pinnedNetwork, enter bool, args ...string) ([]byte, error) {

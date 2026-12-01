@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/caitunai/appnet/internal/atomicfile"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // DefaultPath is the active host configuration path.
@@ -49,8 +50,8 @@ type Result struct {
 
 // Generate writes the default template to the host configuration directory as root.
 func Generate(mode Mode) (Result, error) {
-	if os.Geteuid() != 0 {
-		return Result{}, errors.New("generating host configuration requires root")
+	if err := identity.RequireAdministrator("generating host configuration"); err != nil {
+		return Result{}, err
 	}
 
 	return generate(DefaultPath, mode, discoverHostDefaults())

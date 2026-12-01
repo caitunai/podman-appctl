@@ -9,6 +9,7 @@ import (
 	"runtime"
 
 	"github.com/caitunai/appnet/internal/atomicfile"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // HostUnitName is the systemd unit for initializing the host network.
@@ -22,8 +23,8 @@ func InstallHostUnit() (string, error) {
 	if runtime.GOOS != "linux" {
 		return "", errors.New("installing the host unit requires Linux")
 	}
-	if os.Geteuid() != 0 {
-		return "", errors.New("installing the host unit requires root")
+	if err := identity.RequireAdministrator("installing the host unit"); err != nil {
+		return "", err
 	}
 	return installHostUnit("/etc/systemd/system")
 }

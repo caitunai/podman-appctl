@@ -7,13 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 const (
@@ -85,23 +84,6 @@ func serviceNetwork(service string, entry Registration, current attachment) Serv
 	return result
 }
 
-func serviceCaller() (uint32, error) {
-	if os.Geteuid() != 0 {
-		return 0, errors.New("accessing service networking requires root or an authorized sudo rule")
-	}
-	if uid := os.Getuid(); uid != 0 {
-		return uint32(uid), nil
-	}
-	if sudoUID, set := os.LookupEnv("SUDO_UID"); set {
-		uid, err := strconv.ParseUint(sudoUID, 10, 32)
-		if err != nil || uid == uint64(^uint32(0)) {
-			return 0, errors.New("invalid SUDO_UID for service operation")
-		}
-		return uint32(uid), nil
-	}
-	return 0, nil
-}
-
 func authorizeService(caller uint32, service string, entry Registration) error {
 	if caller != 0 && caller != entry.OwnerUID {
 		return fmt.Errorf("UID %d is not authorized for service %q", caller, service)
@@ -109,9 +91,22 @@ func authorizeService(caller uint32, service string, entry Registration) error {
 	return nil
 }
 
+func visibleRegistrations(caller uint32, entries map[string]Registration) map[string]Registration {
+	if caller == 0 {
+		return entries
+	}
+	visible := make(map[string]Registration)
+	for name, entry := range entries {
+		if entry.OwnerUID == caller {
+			visible[name] = entry
+		}
+	}
+	return visible
+}
+
 // Attach connects a registered service and returns its effective network settings.
 func Attach(ctx context.Context, log io.Writer, service, bridge string, requested *Registration) (ServiceNetwork, error) {
-	caller, err := serviceCaller()
+	caller, err := identity.PrivilegedUID()
 	if err != nil {
 		return ServiceNetwork{}, err
 	}
@@ -376,7 +371,7 @@ func (store *serviceStore) rollbackAttachment(ctx context.Context, commands serv
 
 // Detach disconnects a stopped service and optionally removes its registration.
 func Detach(ctx context.Context, log io.Writer, service, bridge string, remove bool) (ServiceNetwork, error) {
-	caller, err := serviceCaller()
+	caller, err := identity.PrivilegedUID()
 	if err != nil {
 		return ServiceNetwork{}, err
 	}

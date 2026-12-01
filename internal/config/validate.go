@@ -13,6 +13,8 @@ import (
 
 	"github.com/spf13/viper"
 	"golang.org/x/sys/unix"
+
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 const schemaVersion = 1
@@ -100,6 +102,15 @@ func LoadNetworks() (HostNetworks, error) {
 
 // Validate checks a host TOML file without reading or changing host network state.
 func Validate(path string) error {
+	if os.Geteuid() == 0 {
+		uid, err := identity.PrivilegedUID()
+		if err != nil {
+			return err
+		}
+		if uid != 0 {
+			return errors.New("validate an explicit configuration file without sudo")
+		}
+	}
 	_, err := loadNetworks(path, false)
 	return err
 }

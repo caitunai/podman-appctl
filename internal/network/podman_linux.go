@@ -13,19 +13,7 @@ import (
 	"syscall"
 )
 
-const (
-	hostCommandPath        = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
-	podmanStateInitialized = "initialized"
-)
-
-func systemProgram(name string) (string, error) {
-	for dir := range strings.SplitSeq(hostCommandPath, ":") {
-		if path, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
-			return path, nil
-		}
-	}
-	return "", fmt.Errorf("required program %q was not found in the system paths", name)
-}
+const podmanStateInitialized = "initialized"
 
 type podmanClient struct {
 	path       string

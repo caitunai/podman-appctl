@@ -7,10 +7,22 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
+const hostCommandPath = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
+
 type commandRunner func(context.Context, string, ...string) ([]byte, error)
+
+func systemProgram(name string) (string, error) {
+	for dir := range strings.SplitSeq(hostCommandPath, ":") {
+		if path, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("required program %q was not found in the system paths", name)
+}
 
 func loggedCommands(log io.Writer) commandRunner {
 	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -19,7 +31,14 @@ func loggedCommands(log io.Writer) commandRunner {
 }
 
 func runCommand(ctx context.Context, log io.Writer, name string, args ...string) ([]byte, error) {
-	return runProcess(log, exec.CommandContext(ctx, name, args...))
+	path, err := systemProgram(name)
+	if err != nil {
+		return nil, err
+	}
+	command := exec.CommandContext(ctx, path, args...)
+	command.Env = []string{"PATH=" + hostCommandPath, "LANG=C"}
+	command.Dir = "/"
+	return runProcess(log, command)
 }
 
 func runProcess(log io.Writer, command *exec.Cmd) ([]byte, error) {

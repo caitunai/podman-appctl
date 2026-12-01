@@ -6,14 +6,12 @@ import (
 	"io"
 	"maps"
 	"net/netip"
-	"os"
 	"slices"
 	"strconv"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
-
-var errInventoryRoot = errors.New("listing Appnet resources requires root")
 
 // ListPods reports Appnet services registered to Podman pods.
 func ListPods(ctx context.Context, log io.Writer) (Inventory[ServiceListEntry], error) {
@@ -26,15 +24,16 @@ func ListServices(ctx context.Context, log io.Writer) (Inventory[ServiceListEntr
 }
 
 func listWorkloads(ctx context.Context, log io.Writer, podsOnly bool) (Inventory[ServiceListEntry], error) {
-	if os.Geteuid() != 0 {
-		return inventoryFailure[ServiceListEntry]("authorization", errInventoryRoot)
+	caller, err := identity.PrivilegedUID()
+	if err != nil {
+		return inventoryFailure[ServiceListEntry]("authorization", err)
 	}
 	store, err := openStatusStore(registryDirectory, runtimeDirectory)
 	if err != nil {
 		return inventoryFailure[ServiceListEntry]("registry", err)
 	}
 	defer store.close()
-	names := selectStatusServices(store.entries, StatusFilter{})
+	names := selectStatusServices(visibleRegistrations(caller, store.entries), StatusFilter{})
 	if podsOnly {
 		names = slices.DeleteFunc(names, func(service string) bool { return store.entries[service].PodName == "" })
 	}
@@ -83,8 +82,9 @@ func (q *statusQuery) inventoryHostLinks(ctx context.Context, store *serviceStor
 
 // ListBridges reports configured Appnet bridges, their observed IPv4 addresses and their service domains.
 func ListBridges(ctx context.Context, log io.Writer) (Inventory[BridgeListEntry], error) {
-	if os.Geteuid() != 0 {
-		return inventoryFailure[BridgeListEntry]("authorization", errInventoryRoot)
+	caller, err := identity.PrivilegedUID()
+	if err != nil {
+		return inventoryFailure[BridgeListEntry]("authorization", err)
 	}
 	store, storeErr := openStatusStore(registryDirectory, runtimeDirectory)
 	if storeErr == nil {
@@ -110,7 +110,7 @@ func ListBridges(ctx context.Context, log io.Writer) (Inventory[BridgeListEntry]
 		if err != nil {
 			query.issue("hosts", "", err)
 		} else {
-			domains = registeredBridgeDomains(networks, store.entries, managed)
+			domains = registeredBridgeDomains(networks, visibleRegistrations(caller, store.entries), managed)
 		}
 	}
 	items := make([]BridgeListEntry, 0, len(networks))
@@ -155,8 +155,9 @@ func registeredBridgeDomains(networks config.HostNetworks, entries map[string]Re
 
 // ListProjects groups Appnet service registrations by project.
 func ListProjects(_ context.Context, _ io.Writer) (Inventory[ProjectListEntry], error) {
-	if os.Geteuid() != 0 {
-		return inventoryFailure[ProjectListEntry]("authorization", errInventoryRoot)
+	caller, err := identity.PrivilegedUID()
+	if err != nil {
+		return inventoryFailure[ProjectListEntry]("authorization", err)
 	}
 	store, err := openStatusStore(registryDirectory, runtimeDirectory)
 	if err != nil {
@@ -164,7 +165,7 @@ func ListProjects(_ context.Context, _ io.Writer) (Inventory[ProjectListEntry], 
 	}
 	defer store.close()
 	projects := make(map[string][]string)
-	for name, entry := range store.entries {
+	for name, entry := range visibleRegistrations(caller, store.entries) {
 		projects[entry.Project] = append(projects[entry.Project], name)
 	}
 	items := make([]ProjectListEntry, 0, len(projects))

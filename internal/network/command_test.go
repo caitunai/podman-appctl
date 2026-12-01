@@ -9,6 +9,7 @@ import (
 )
 
 func TestRunCommandLogsOutputAndExit(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	var log bytes.Buffer
 	stdout, err := runCommand(t.Context(), &log, "sh", "-c", `printf 'result\n'; printf 'diagnostic\n' >&2; exit 7`)
 	if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 7 {

@@ -10,11 +10,12 @@ import (
 	"slices"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // ReadServiceIP reports the live Appnet address of one authorized service.
 func ReadServiceIP(ctx context.Context, log io.Writer, service, member string) (ServiceIP, error) {
-	caller, err := serviceCaller()
+	caller, err := identity.PrivilegedUID()
 	if err != nil {
 		return ServiceIP{}, err
 	}

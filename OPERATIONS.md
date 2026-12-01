@@ -57,7 +57,7 @@ sudo mv -f /usr/local/bin/appnet.new /usr/local/bin/appnet
 ```sh
 ip -br -4 address
 ip -4 route show table all
-sudo /usr/local/bin/appnet config
+sudo env -u SUDO_UID /usr/local/bin/appnet config
 sudoedit /etc/appnet/config.toml
 sudo /usr/local/bin/appnet config validate
 ```
@@ -69,7 +69,7 @@ sudo /usr/local/bin/appnet config validate
 `install service` 创建 `/etc/systemd/system/appnet.service` 并打印后续命令。管理员自行加载和启用 unit。安装命令发现已有文件会保留它，升级时可先用 `systemctl cat appnet.service` 检查路径与依赖。
 
 ```sh
-sudo /usr/local/bin/appnet install service
+sudo env -u SUDO_UID /usr/local/bin/appnet install service
 sudo systemctl daemon-reload
 sudo systemctl enable --now appnet.service
 sudo systemctl status appnet.service --no-pager
@@ -91,9 +91,9 @@ sudo ss -lntup 'sport = :53'
 ### 3.4 可选的额外 bridge 与独立出口
 
 ```sh
-sudo /usr/local/bin/appnet config add-bridge br-backend \
+sudo env -u SUDO_UID /usr/local/bin/appnet config add-bridge br-backend \
   --subnet 10.201.57.0/24 --gateway 10.201.57.1
-sudo /usr/local/bin/appnet init --bridge br-backend
+sudo env -u SUDO_UID /usr/local/bin/appnet init --bridge br-backend
 sudo /usr/local/bin/appnet check --bridge br-backend
 ```
 
@@ -121,7 +121,7 @@ sudo env -u SUDO_UID /usr/local/bin/appnet attach appnet-auto-web \
   --project appnet-test --owner-uid "$(id -u www)" --container-name appnet-auto-web --bridge br-app
 sudo env -u SUDO_UID /usr/local/bin/appnet pod create appnet-auto-pod \
   --bridge br-app --project appnet-test --owner-uid "$(id -u www)"
-sudo /usr/local/bin/appnet list service
+sudo env -u SUDO_UID /usr/local/bin/appnet list service
 ```
 
 **待在 Linux 服务器验证。** 两次接网的 stdout 应返回同一子网内不同的 `ipv4`，服务清单应显示这两个地址已登记。对手工创建并初始化 infra 的 Pod，也可用 `attach --pod-name <Pod 名称>` 验证。停止试点并普通 `detach` 后，在服务清单中确认 `registered_ipv4` 保留。按原启动流程重新接网后应沿用原地址。验证完毕后，停止试点容器和 Pod，再由管理员通过 root 入口运行 `remove service appnet-auto-web` 和 `pod remove appnet-auto-pod` 清理并释放地址。
@@ -152,11 +152,11 @@ podman pod start appnet-ops-demo
 podman ps --pod
 ```
 
-管理员执行 `sudo /usr/local/bin/appnet status appnet-ops-demo`，预期 Pod 为 `running`、`attachment.state` 为 `attached`，`listeners` 中有 TCP `8000`。 [Podman Pod 启动](https://docs.podman.io/en/v5.4.2/markdown/podman-pod-start.1.html)
+以部署用户 `www` 按第 6.1 节配置授权后执行 `sudo /usr/local/bin/appnet status appnet-ops-demo`，预期 Pod 为 `running`、`attachment.state` 为 `attached`，`listeners` 中有 TCP `8000`。 [Podman Pod 启动](https://docs.podman.io/en/v5.4.2/markdown/podman-pod-start.1.html)
 
 ## 5. 发布端口与验收
 
-管理员确认宿主机端口空闲后添加映射，并测试本机访问。
+部署用户 `www` 通过第 6.1 节的授权为自己的服务添加映射，并测试本机访问。
 
 ```sh
 sudo /usr/local/bin/appnet dnat add appnet-ops-demo \
@@ -183,16 +183,10 @@ dig @10.201.55.1 appnet-ops-demo.internal A +short
 
 ### 批量更新 DNAT
 
-**待在 Linux 试点宿主机验证。** 以下示例使用上节已运行并发布 TCP `18030 → 8000` 的 Pod。管理员确认 TCP `18033` 和 `18034` 空闲后运行批次。委托部署用户时，在 sudoers 中精确授权完整参数，并直接使用 `sudo -n /usr/local/bin/appnet` 以保留调用者 UID。
-
-例如，由管理员用 `visudo` 把下面这条批次授权给 Pod 的登记用户 `www`。sudoers 中的冒号写作 `\:`，命令行参数中使用普通冒号。 [sudoers 参数匹配](https://manpages.debian.org/trixie/sudo/sudoers.5.en.html#Cmnd)
-
-```sudoers
-www ALL=(root) NOPASSWD: /usr/local/bin/appnet dnat apply --remove appnet-ops-demo\:tcp\:18030\:8000 --add appnet-ops-demo\:tcp\:18033\:8000 --add appnet-ops-demo\:tcp\:18034\:8000
-```
+**待在 Linux 试点宿主机验证。** 以下示例使用上节已运行并发布 TCP `18030 → 8000` 的 Pod。确认 TCP `18033` 和 `18034` 空闲后，由服务登记用户 `www` 使用第 6.1 节配置的 Appnet sudo 入口执行。
 
 ```sh
-sudo env -u SUDO_UID /usr/local/bin/appnet dnat apply \
+sudo -n /usr/local/bin/appnet dnat apply \
   --remove appnet-ops-demo:tcp:18030:8000 \
   --add appnet-ops-demo:tcp:18033:8000 \
   --add appnet-ops-demo:tcp:18034:8000
@@ -203,7 +197,7 @@ curl --fail --max-time 5 http://127.0.0.1:18034/
 
 预期 stdout 返回 `{"version":1,"added":2,"updated":0,"removed":1}`，新 TCP 连接可访问 `18033` 和 `18034`，`18030` 从登记中撤回。重复原命令时，变更计数均为 `0`。再以 `appnet-ops-demo:tcp:18033:8001` 作为错误的 `--remove` 传入，并同时请求新增一条空闲端口。预期非零退出，已安装映射及新增请求涉及的端口均保持操作前状态。
 
-当查询报告 `dnat_pending` 时，按 stderr 修复故障后重试原命令，或由管理员运行 `sudo /usr/local/bin/appnet init` 完成待处理批次。回滚用以下反向批次恢复原发布。回退 Appnet 二进制前先完成待处理批次。
+当查询报告 `dnat_pending` 时，按 stderr 修复故障后重试原命令，或由管理员运行 `sudo env -u SUDO_UID /usr/local/bin/appnet init` 完成待处理批次。回滚用以下反向批次恢复原发布。回退 Appnet 二进制前先完成待处理批次。
 
 ```sh
 sudo env -u SUDO_UID /usr/local/bin/appnet dnat apply \
@@ -230,7 +224,7 @@ ip=$(sudo /usr/local/bin/appnet ip appnet-ops-demo --member appnet-ops-demo-web 
 
 ### 盘点本机资源
 
-在目标 Linux 主机上由管理员执行以下命令。每条命令在 stdout 输出一行 JSON，在 stderr 记录诊断。
+在目标 Linux 主机上以试点服务的部署用户执行以下命令。管理员需要盘点所有用户时，在 root 会话中直接执行相同的 Appnet 子命令。每条命令在 stdout 输出一行 JSON，在 stderr 记录诊断。
 
 ```sh
 sudo /usr/local/bin/appnet list pod
@@ -261,40 +255,16 @@ jq '{version, complete, bridges, services, dnat, issues}' status.json
 
 ### 6.1 配置受限 sudo
 
-管理员通过 `sudo visudo -f /etc/sudoers.d/appnet-ops-demo` 写入以下规则。规则按二进制绝对路径和服务名精确授权。
+管理员先安装带调用者权限检查的 Appnet，再通过 `sudo visudo -f /etc/sudoers.d/appnet` 为部署账号配置一个命令授权。二进制及其安装目录应由 root 控制。Appnet 根据 sudo 提供的 `SUDO_UID` 和资源归属授权操作。`NOPASSWD` 供 systemd 用户单元和 appctl 非交互调用，`NOSETENV` 和命令专用的环境默认值由 sudo 管理身份变量。 [sudoers 手册](https://github.com/sudo-project/sudo/blob/main/docs/sudoers.man.in)
 
 ```sudoers
-www ALL=(root) NOPASSWD: /usr/local/bin/appnet attach appnet-ops-demo, /usr/local/bin/appnet detach appnet-ops-demo
+Defaults!/usr/local/bin/appnet env_reset, env_keep="TERM", env_check="TERM"
+www ALL=(root) NOPASSWD: NOSETENV: /usr/local/bin/appnet
 ```
 
-需要从应用中查询 IP 时，按实际调用形式授权。以下示例授权 `www` 查询登记在自己名下的试点服务及其 HTTP 容器。
+部署用户直接用 `sudo -n /usr/local/bin/appnet …` 操作自己登记的服务。要委托该用户创建 Pod 或移除专用 bridge，管理员在目标 bridge 的 `[host]` 或 `[[bridges]]` 段设置该用户的 `owner_uid`。移除 bridge 时还会校验所有登记和运行时记录的归属。配置写入、初始化、安装系统 unit 和首次手工 `attach` 使用管理员 root 入口。候选配置文件用 `appnet config validate ./candidate.toml` 以当前用户身份校验。
 
-```sudoers
-www ALL=(root) NOPASSWD: /usr/local/bin/appnet ip appnet-ops-demo
-www ALL=(root) NOPASSWD: /usr/local/bin/appnet ip appnet-ops-demo --member appnet-ops-demo-web
-```
-
-需要让 `www` 永久下线自己登记的服务时，可为该服务单独授权删除。
-
-```sudoers
-www ALL=(root) NOPASSWD: /usr/local/bin/appnet pod remove appnet-ops-demo
-```
-
-若 `br-app` 明确配置了 `owner_uid` 为 `www` 的 UID，也可授权部署用户按指定名称和固定 IP 自行创建。部署用户按授权中的参数顺序运行 `sudo /usr/local/bin/appnet pod create ...`。
-
-```sudoers
-www ALL=(root) NOPASSWD: /usr/local/bin/appnet pod create appnet-ops-demo --bridge br-app --ipv4 10.201.55.30 --project appnet-demo
-```
-
-需要委托删除专用 bridge 时，管理员运行 `id -u www`，用 `sudoedit /etc/appnet/config.toml` 在目标 bridge 的 `[[bridges]]` 段加入 `owner_uid = <实际 UID>`。默认 bridge 的归属配置写在 `[host]`。各 bridge 独立配置，缺省时由管理员删除。运行 `sudo /usr/local/bin/appnet config validate`，然后按 bridge 名精确授权。
-
-```sudoers
-www ALL=(root) NOPASSWD: /usr/local/bin/appnet remove bridge br-backend
-```
-
-如果目标 bridge 上还有其他 UID 的登记或接网记录，Appnet 会在执行清理前拒绝部署用户的删除请求。试点时用可删除的服务验证自己的请求成功、其他 UID 的服务及未委托的 bridge 保持原状。
-
-撤回委托时，用 `visudo` 移除相应的删除授权。撤回 bridge 归属时，同时从对应配置段移除 `owner_uid`，再校验配置。
+**待在 Linux 服务器验证。** 管理员先运行 `sudo visudo -c`。以仅获 Appnet sudo 权限的 `www` 执行 `sudo -n /usr/local/bin/appnet status --project appnet-demo` 和 `sudo -n /usr/local/bin/appnet ip appnet-ops-demo`，预期可查询自己的服务。再尝试 `sudo -n /usr/local/bin/appnet init`、`sudo -n /usr/local/bin/appnet config validate ./candidate.toml` 及对其他 UID 服务的 IP 查询，预期退出非零。运行 `sudo -n SUDO_UID=0 /usr/local/bin/appnet status` 时，预期 sudo 拒绝覆盖身份变量。若需回退，先通过 `visudo` 撤销整条 Appnet 授权并恢复旧版的精确规则，再替换回旧版二进制。
 
 ### 6.2 安装部署用户的启动脚本和 unit
 
@@ -444,7 +414,7 @@ sudo cp -a /var/lib/appnet "$backup_dir/registry"
 printf 'Backup directory: %s\n' "$backup_dir"
 
 sudo install -o root -g root -m 0755 ./appnet /usr/local/bin/appnet.new
-sudo /usr/local/bin/appnet.new config --new
+sudo env -u SUDO_UID /usr/local/bin/appnet.new config --new
 ```
 
 修改并用新版的 `config validate <候选文件>` 校验候选配置。按需替换生效配置，涉及子网、网关、bridge 或固定 IP 的变更时先停止相关 Pod，按网络迁移处理。确认后原子替换二进制并复测一个 Pod。
@@ -454,18 +424,18 @@ sudo mv -f /usr/local/bin/appnet.new /usr/local/bin/appnet
 sudo /usr/local/bin/appnet config validate
 sudo systemctl restart appnet.service
 sudo /usr/local/bin/appnet check
-sudo /usr/local/bin/appnet status appnet-ops-demo
+sudo env -u SUDO_UID /usr/local/bin/appnet status appnet-ops-demo
 ```
 
-回滚时停用受影响的用户 unit，在同目录用临时文件原子换回相互匹配的二进制、配置和解析文件，重新校验 TOML，再启动 Appnet 系统服务和 Pod 用户服务。只有在确认可以覆盖备份后产生的登记及映射变更时，才恢复 `/var/lib/appnet/` 的备份。恢复后用 `status`、DNS 查询和对端请求验收。
+回滚时停用受影响的用户 unit。如果要回到采用逐条 sudo 授权的旧版，先按第 6.1 节恢复旧规则。随后在同目录用临时文件原子换回相互匹配的二进制、配置和解析文件，重新校验 TOML，再启动 Appnet 系统服务和 Pod 用户服务。只有在确认可以覆盖备份后产生的登记及映射变更时，才恢复 `/var/lib/appnet/` 的备份。恢复后用 `status`、DNS 查询和对端请求验收。
 
 ### 临时停用与永久下线
 
 | 目的 | 操作 |
 | --- | --- |
 | 暂停整个 Pod | 部署用户执行 `systemctl --user stop appnet-ops-demo-pod.service`。停止流程调用普通 `detach`，清理 veth 和 Appnet hosts 记录，保留固定 IP 登记及 DNAT。用 `systemctl --user start appnet-ops-demo-web.service` 恢复。 |
-| 撤回一个发布端口 | 管理员执行 `sudo /usr/local/bin/appnet dnat remove --protocol tcp --host-port 18030`。 |
-| 永久删除 Pod 服务 | 部署用户先执行 `systemctl --user disable --now appnet-ops-demo-web.service` 并停止 Pod unit。获得删除授权后，以登记用户执行 `sudo /usr/local/bin/appnet pod remove appnet-ops-demo`。管理员也可使用 `sudo env -u SUDO_UID` 入口。最后清理该服务的用户 unit 和 sudoers 授权。 |
+| 撤回一个发布端口 | 服务的登记用户执行 `sudo /usr/local/bin/appnet dnat remove --protocol tcp --host-port 18030`。 |
+| 永久删除 Pod 服务 | 部署用户先执行 `systemctl --user disable --now appnet-ops-demo-web.service` 并停止 Pod unit，再以登记用户执行 `sudo /usr/local/bin/appnet pod remove appnet-ops-demo`。管理员也可使用 `sudo env -u SUDO_UID` 入口。最后清理该服务的用户 unit。 |
 | 永久删除 bridge | 先停用使用该 bridge 的所有部署 unit。已登记为 bridge 所有者并获得 sudo 授权的用户可执行 `sudo /usr/local/bin/appnet remove bridge br-backend`。共享 bridge 或含其他用户服务的 bridge 由管理员使用 `sudo env -u SUDO_UID` 入口删除。命令会删除目标 bridge 上的登记服务，并清理对应 NAT、hosts、容器解析文件和 systemd-resolved 监听。 |
 
 **待在 Linux 服务器验证。** 在试点 Pod 运行时，管理员执行 `sudo env -u SUDO_UID /usr/local/bin/appnet pod remove appnet-ops-demo`，预期非零退出，stderr 列出 `appnet-ops-demo-web` 及状态，原端口和域名继续可用。停止试点 Pod 和相关 unit 后重试，预期 stdout 返回 `registration_absent: true`。以部署用户检查 `podman pod ps`，以管理员检查 `appnet status`、`appnet dnat list`、宿主机 hosts 和先前记录的 veth，确认该 Pod 及对应资源已清理。若需要恢复，按第 4 节重新创建 Pod 和业务成员，再按第 5 节恢复端口映射；提前保留原部署参数和持久数据。
@@ -502,19 +472,11 @@ appctl deploy myapp --managed-pod backend --bridge br-app
 appctl status myapp
 ```
 
-Appctl 用 `sudo -n appnet pod create` 以部署 UID 创建 Pod 并接网。委托创建要求管理员把目标 bridge 的 `owner_uid` 配成该部署 UID，并精确授权创建命令。下面以 `www` 为例。Pod 查询、逐成员查询和端口的其他授权见本节后面的 sudo 规则。
-
-```sudoers
-www ALL=(root) NOPASSWD: /usr/local/bin/appnet pod create backend --bridge br-app --project myapp, \
-    /usr/local/bin/appnet attach backend, \
-    /usr/local/bin/appnet status --project myapp
-```
-
-上例授权自动分配地址的命令。若部署指定地址，管理员需精确授权 `/usr/local/bin/appnet pod create backend --bridge br-app --ipv4 10.201.55.30 --project myapp`。appctl 将创建结果中的 Pod ID 和实际 IPv4 写入项目记录。后续 `appctl deploy myapp` 复用记录。成员的用户单元依赖 `appctl-myapp-pod.service`，由它在需要时初始化、接网并启动 infra。整机启动的依赖顺序仍按上节配置。已登记 Pod 的 Podman 对象缺失时，先由管理员核对并清理原登记，再重试部署。
+Appctl 用 `sudo -n appnet pod create` 以部署 UID 创建 Pod 并接网。管理员把目标 bridge 的 `owner_uid` 配成该部署 UID，并按第 6.1 节授权 Appnet 二进制。appctl 将创建结果中的 Pod ID 和实际 IPv4 写入项目记录。后续 `appctl deploy myapp` 复用记录。成员的用户单元依赖 `appctl-myapp-pod.service`，由它在需要时初始化、接网并启动 infra。整机启动的依赖顺序仍按上节配置。已登记 Pod 的 Podman 对象缺失时，先由管理员核对并清理原登记，再重试部署。
 
 在 Linux 试点宿主机上待验证。以部署用户执行上例，确认 `appctl status myapp --network` 显示 `br-app`，实际 IPv4 与固定 IPv4 均等于 `sudo -n /usr/local/bin/appnet ip backend` 返回的地址。再次运行 `appctl deploy myapp`，预期沿用原 Pod ID 和 IPv4。重启一个成员，预期地址和 infra ID 沿用。再选择一个已存在的 Pod 部署试点成员，确认状态显示 `existing` 且 Pod ID 沿用。
 
-回滚时以部署用户运行 `appctl remove myapp` 撤回业务单元及其端口。要同时回收 appctl 创建的 Pod，管理员向部署用户精确授权 `/usr/local/bin/appnet pod remove backend`，再由部署用户执行 `appctl remove myapp --pod`。Appctl 会检查 Pod ID、Appnet 登记、现存容器以及其他项目的依赖，再撤回 Pod 登记。要回退 appctl 版本，在仍使用新版 appctl 时先撤除本节创建的项目单元，再恢复上一版并重新部署。
+回滚时以部署用户运行 `appctl remove myapp` 撤回业务单元及其端口。要同时回收 appctl 创建的 Pod，使用 `appctl remove myapp --pod`。Appctl 会检查 Pod ID、Appnet 登记、现存容器以及其他项目的依赖，再撤回 Pod 登记。要回退 appctl 版本，在仍使用新版 appctl 时先撤除本节创建的项目单元，再恢复上一版并重新部署。
 
 ### 查看项目网络
 
@@ -525,7 +487,7 @@ appctl status myapp --network
 appctl status myapp web --view network
 ```
 
-普通 Podman 网络读取部署账户可见的容器或 Pod infra 信息。Appnet 项目视图使用已有的 `status --project myapp` 授权。按成员查询或查看外部共享 Pod 时，管理员还需用 `visudo` 授权实际登记名，例如 `www ALL=(root) NOPASSWD: /usr/local/bin/appnet status backend`。
+普通 Podman 网络读取部署账号可见的容器或 Pod infra 信息。Appnet 项目、成员和外部 Pod 查询都使用第 6.1 节的同一条 sudo 授权。按登记名查询外部 Pod 时，该 Pod 须登记在调用者的 UID 下。
 
 预期共享 Pod 的各成员显示相同的 bridge 和固定 IPv4。对已接网的 Pod，核对实际 IPv4、bridge 的 DNS 和解析文件路径。已发布端口的成员会列出其 DNAT 规则与目标监听状态。选择单个成员时应只看到该成员的端口。对普通 Podman 服务，核对网络名称和宿主机发布端口。若 Appnet 查询不完整，预期仍显示可取得的行并返回退出码 1。网络视图为只读操作，切回运行状态用 `appctl status myapp`。
 
@@ -555,36 +517,18 @@ sudo env -u SUDO_UID /usr/local/bin/appnet attach appnet-web \
 # 部署用户
 podman rm --force appnet-web
 # 管理员
-sudo /usr/local/bin/appnet detach appnet-web
+sudo env -u SUDO_UID /usr/local/bin/appnet detach appnet-web
 ```
 
 完成下一节的 sudo 授权后，由部署用户执行 `appctl deploy appnet-web --bridge br-app`。后续部署继续提供同一 `--bridge`，普通 `start`、`stop` 和 `restart` 沿用已安装的单元。临时停止保留固定 IP 及发布端口，下次启动会恢复 veth 和域名。
 
 ### 日常 sudo 授权
 
-由管理员先安装支持 `ip` 和 `dnat list` 的 Appnet，再用 `visudo` 为部署账户添加精确规则。升级 appctl 可执行文件前先完成这两步，已安装的 systemd 单元会在启动时调用新版 appctl。以下示例授权上面的独立容器、指定端口和查询。appctl 使用非交互 sudo，服务重启和开机运行时同样需要免密授权。
+管理员先安装带调用者权限检查的 Appnet，再按第 6.1 节配置部署账号的免密授权。升级 appctl 可执行文件前先完成这两步。已安装的 systemd 单元会在启动时调用新版 appctl。
 
-```sudoers
-Cmnd_Alias APPNET_WEB = /usr/local/bin/appnet attach appnet-web, \
-    /usr/local/bin/appnet detach appnet-web, \
-    /usr/local/bin/appnet ip appnet-web, \
-    /usr/local/bin/appnet dnat add appnet-web --protocol tcp --host-port 18031 --container-port 80, \
-    /usr/local/bin/appnet dnat remove --protocol tcp --host-port 18031
-Cmnd_Alias APPNET_STATUS = /usr/local/bin/appnet status "", \
-    /usr/local/bin/appnet status appnet-web, \
-    /usr/local/bin/appnet status --project appnet-web, \
-    /usr/local/bin/appnet dnat list
-www ALL=(root) NOPASSWD: APPNET_WEB, APPNET_STATUS
-```
+部署时按部署 UID 和 Podman 名称查找登记，支持同一部署 UID 的跨项目共享 Pod。接网、逐成员查询和端口更新都使用同一个 sudo 入口。
 
-Appnet Pod 按登记名授权 `ip`，并为每个业务成员授权 `ip … --member <Podman 容器名>`。部署时的 `status` 根据部署 UID 和 Podman 名称查找登记，支持登记名不同或跨项目共享的 Pod。以下两项可添加到上面的查询授权中，成员名换成实际 Podman 名称。
-
-```sudoers
-www ALL=(root) NOPASSWD: /usr/local/bin/appnet ip appnet-ops-demo, \
-    /usr/local/bin/appnet ip appnet-ops-demo --member appnet-ops-demo-web
-```
-
-DNAT 删除按协议与宿主机端口授权。管理员把这些端口专门分配给对应的 appctl 部署，变更分配时先用 appctl 撤回旧部署。调整 Compose `ports` 前同时授权撤回旧端口和发布新端口。appctl 会核对并保留已有的其他映射。支持固定的 TCP/UDP 端口，发布覆盖 Appnet 的物理 IPv4 入口和本机回环。宿主机防火墙仍负责控制访问来源。
+部署账号可发布同协议下空闲的高位宿主机端口。宿主机防火墙仍负责控制访问来源。
 
 ### 待验证与回滚
 

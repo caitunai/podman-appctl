@@ -16,13 +16,15 @@ import (
 	"strings"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // ReadStatus reports live Appnet status without changing its configuration.
 func ReadStatus(ctx context.Context, log io.Writer, filter StatusFilter) (StatusReport, error) {
 	query := statusQuery{report: newStatusReport(), commands: serviceCommands{log: log}, serviceListeners: true}
-	if os.Geteuid() != 0 {
-		return query.fail("authorization", errors.New("reading Appnet status requires root"))
+	caller, err := identity.PrivilegedUID()
+	if err != nil {
+		return query.fail("authorization", err)
 	}
 	if filter.Service != "" && (filter.Project != "" || !serviceName.MatchString(filter.Service)) {
 		return query.fail("filter", errors.New("select a valid service or project"))
@@ -30,7 +32,7 @@ func ReadStatus(ctx context.Context, log io.Writer, filter StatusFilter) (Status
 	if filter.Project != "" && !serviceName.MatchString(filter.Project) {
 		return query.fail("filter", fmt.Errorf("invalid project %q", filter.Project))
 	}
-	query.collect(ctx, filter)
+	query.collect(ctx, filter, caller)
 	if !query.report.Complete {
 		return query.report, errors.New("status query is incomplete")
 	}
@@ -59,7 +61,7 @@ func (q *statusQuery) issue(component, resource string, err error) {
 	}
 }
 
-func (q *statusQuery) collect(ctx context.Context, filter StatusFilter) {
+func (q *statusQuery) collect(ctx context.Context, filter StatusFilter, caller uint32) {
 	run := q.commands.host
 	store, storeErr := openStatusStore(registryDirectory, runtimeDirectory)
 	if storeErr != nil {
@@ -102,7 +104,7 @@ func (q *statusQuery) collect(ctx context.Context, filter StatusFilter) {
 	if storeErr != nil {
 		return
 	}
-	services := selectStatusServices(store.entries, filter)
+	services := selectStatusServices(visibleRegistrations(caller, store.entries), filter)
 	if len(services) == 0 && (filter.Service != "" || filter.Project != "") {
 		q.issue("filter", cmp.Or(filter.Service, filter.Project), errors.New("no registered services matched"))
 	}
@@ -115,7 +117,7 @@ func (q *statusQuery) collect(ctx context.Context, filter StatusFilter) {
 		q.issue("dnat_registry", "", err)
 		return
 	}
-	q.collectDNAT(ctx, store.entries, forwards, services, filter.Service == "" && filter.Project == "", networks, state, hostErr == nil && configErr == nil, tables["appnet_dnat"])
+	q.collectDNAT(ctx, store.entries, forwards, services, caller == 0 && filter.Service == "" && filter.Project == "", networks, state, hostErr == nil && configErr == nil, tables["appnet_dnat"])
 }
 
 func selectStatusServices(entries map[string]Registration, filter StatusFilter) []string {

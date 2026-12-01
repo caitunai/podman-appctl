@@ -2,19 +2,18 @@ package network
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/netip"
-	"os"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // Initialize prepares Appnet networking and the applicable DNS listeners.
 func Initialize(ctx context.Context, log io.Writer, bridge string) error {
-	if os.Geteuid() != 0 {
-		return errors.New("initializing the host network requires root")
+	if err := identity.RequireAdministrator("initializing the host network"); err != nil {
+		return err
 	}
 	// Serialize initialization with other host updates, including attachment and DNAT.
 	store, err := openServiceStore(registryDirectory, runtimeDirectory)

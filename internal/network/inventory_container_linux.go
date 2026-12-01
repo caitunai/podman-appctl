@@ -6,27 +6,29 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"os"
 	"slices"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // ListContainers reports standalone containers and members of registered pods.
 func ListContainers(ctx context.Context, log io.Writer, podService string) (Inventory[ContainerListEntry], error) {
-	if os.Geteuid() != 0 {
-		return inventoryFailure[ContainerListEntry]("authorization", errInventoryRoot)
+	caller, err := identity.PrivilegedUID()
+	if err != nil {
+		return inventoryFailure[ContainerListEntry]("authorization", err)
 	}
 	store, err := openStatusStore(registryDirectory, runtimeDirectory)
 	if err != nil {
 		return inventoryFailure[ContainerListEntry]("registry", err)
 	}
 	defer store.close()
-	if podService != "" && store.entries[podService].PodName == "" {
+	entries := visibleRegistrations(caller, store.entries)
+	if podService != "" && entries[podService].PodName == "" {
 		return inventoryFailure[ContainerListEntry]("filter", fmt.Errorf("service %q is not registered to a pod", podService))
 	}
 	query := statusQuery{report: newStatusReport(), commands: serviceCommands{log: log}}
-	names := selectStatusServices(store.entries, StatusFilter{Service: podService})
+	names := selectStatusServices(entries, StatusFilter{Service: podService})
 	if len(names) == 0 {
 		return inventoryResult[ContainerListEntry](query.report, nil)
 	}

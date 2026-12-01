@@ -11,11 +11,12 @@ import (
 	"time"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // CreatePod creates a rootless Pod, initializes its infra container and attaches it to Appnet.
 func CreatePod(ctx context.Context, log io.Writer, name, project, bridge string, owner uint32, addr netip.Addr) (_ ServiceNetwork, resultErr error) {
-	caller, err := serviceCaller()
+	caller, err := identity.PrivilegedUID()
 	if err != nil {
 		return ServiceNetwork{}, err
 	}

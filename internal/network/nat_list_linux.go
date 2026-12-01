@@ -4,15 +4,15 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
 
 	"github.com/caitunai/appnet/internal/config"
+	"github.com/caitunai/appnet/internal/identity"
 )
 
 // ListSNAT reports configured outbound rules and their installation state.
 func ListSNAT(ctx context.Context, log io.Writer) (NATList[SNATEntry], error) {
-	if os.Geteuid() != 0 {
-		return natListFailure[SNATEntry]("authorization", errors.New("listing SNAT rules requires root"))
+	if _, err := identity.PrivilegedUID(); err != nil {
+		return natListFailure[SNATEntry]("authorization", err)
 	}
 	query := statusQuery{report: newStatusReport(), commands: serviceCommands{log: log}}
 	networks, err := config.LoadNetworks()
@@ -30,8 +30,8 @@ func ListSNAT(ctx context.Context, log io.Writer) (NATList[SNATEntry], error) {
 
 // ListDNAT reports registered port mappings and their installation state.
 func ListDNAT(ctx context.Context, log io.Writer) (NATList[DNATEntry], error) {
-	if os.Geteuid() != 0 {
-		return natListFailure[DNATEntry]("authorization", errors.New("listing DNAT mappings requires root"))
+	if _, err := identity.PrivilegedUID(); err != nil {
+		return natListFailure[DNATEntry]("authorization", err)
 	}
 	query := statusQuery{report: newStatusReport(), commands: serviceCommands{log: log}}
 	store, err := openStatusStore(registryDirectory, runtimeDirectory)
