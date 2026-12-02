@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"reflect"
 	"testing"
@@ -37,5 +38,28 @@ func TestDNATApplyCommand(t *testing.T) {
 	}
 	if want := "{\"version\":1,\"added\":1,\"updated\":1,\"removed\":0}\n"; stdout.String() != want {
 		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+	}
+}
+
+func TestDNATApplyFailureReceipt(t *testing.T) {
+	failure := errors.New("batch failed")
+	for _, rejected := range []bool{true, false} {
+		var stdout bytes.Buffer
+		command := newDNATApplyCommand(func(context.Context, io.Writer, network.DNATBatch) (network.DNATBatchResult, error) {
+			return network.DNATBatchResult{Version: 1, Rejected: rejected}, failure
+		})
+		command.SetOut(&stdout)
+		command.SetErr(io.Discard)
+		command.SetArgs([]string{"--add", "web:tcp:18080:80"})
+		if err := command.ExecuteContext(t.Context()); !errors.Is(err, failure) {
+			t.Fatalf("rejected=%t: expected batch error, got %v", rejected, err)
+		}
+		want := ""
+		if rejected {
+			want = "{\"version\":1,\"added\":0,\"updated\":0,\"removed\":0,\"rejected\":true}\n"
+		}
+		if stdout.String() != want {
+			t.Fatalf("rejected=%t: stdout = %q, want %q", rejected, stdout.String(), want)
+		}
 	}
 }

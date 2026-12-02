@@ -28,13 +28,14 @@ func ApplyDNATBatch(ctx context.Context, log io.Writer, batch DNATBatch) (DNATBa
 	if err != nil {
 		return DNATBatchResult{}, err
 	}
-	next, result, err := planDNATBatch(caller, store.entries, current, batch)
-	if err != nil {
-		return DNATBatchResult{}, err
-	}
 	pending, err := store.loadDNATFile(dnatPendingFile)
 	if err != nil {
 		return DNATBatchResult{}, err
+	}
+	preflight := DNATBatchResult{Version: 1, Rejected: pending == nil}
+	next, result, err := planDNATBatch(caller, store.entries, current, batch)
+	if err != nil {
+		return preflight, err
 	}
 	if pending != nil && !maps.EqualFunc(pending, next, sameDNATForward) {
 		return DNATBatchResult{}, errDNATPending
@@ -43,16 +44,16 @@ func ApplyDNATBatch(ctx context.Context, log io.Writer, batch DNATBatch) (DNATBa
 	if len(next) != 0 {
 		networks, err = config.LoadNetworks()
 		if err != nil {
-			return DNATBatchResult{}, err
+			return preflight, err
 		}
 	}
 	run := loggedCommands(log)
 	if err := checkDelegatedDNATPorts(ctx, run, caller, current, next); err != nil {
-		return DNATBatchResult{}, err
+		return preflight, err
 	}
 	plan, err := resolveDNATUpdate(ctx, run, networks, store.entries, next, batch.Add)
 	if err != nil {
-		return DNATBatchResult{}, err
+		return preflight, err
 	}
 	if pending == nil {
 		if result.Added == 0 && result.Updated == 0 && result.Removed == 0 {

@@ -180,6 +180,8 @@ Appnet 持有登记锁直至整批应用完成。校验通过后保存待完成�
 
 成功时 stdout 输出一行 JSON，例如 `{"version":1,"added":2,"updated":0,"removed":1}`。计数反映持久登记变化。相同批次执行成功后再重试，三个计数均为 `0`。诊断和命令日志写入 stderr。 [试点验证与回滚](OPERATIONS.md#批量更新-dnat)
 
+当 Appnet 已确认没有待完成的宿主机批次，并在写入前拒绝请求时，会返回非零退出码，在版本 1 JSON 中给出 `"rejected":true`。该回执只描述本次调用。没有明确拒绝回执的失败仍需按原批次恢复。
+
 ### NAT 规则列表
 
 在 Linux 宿主机上，获授权的部署用户可执行 `sudo appnet snat`、`sudo appnet list snat` 或 `sudo appnet dnat list`。两个 SNAT 入口输出相同的规则和状态。stdout 是一行 `version: 1` 的 JSON，系统命令和诊断写入 stderr。

@@ -532,9 +532,15 @@ sudo env -u SUDO_UID /usr/local/bin/appnet detach appnet-web
 
 首次发现外部 Pod 时，appctl 从 `status` 按部署 UID 和 Podman 名称查找登记。记录登记名后，后续部署使用 `status <登记名>`，支持同一部署 UID 的跨项目共享 Pod。接网、逐成员查询和批量端口更新都使用同一个 sudo 入口。
 
-多端口部署会将撤回和发布合并为一次调用。收到失败或回执丢失后，部署用户重试原 deploy 或 remove。appctl 会在读取端口清单前重放项目中保存的批次。若提示其他项目留下未完成批次，先恢复对应项目，或请管理员按本手册的 DNAT 恢复步骤处理。
+多端口部署会将撤回和发布合并为一次调用。首次提交收到 Appnet 明确拒绝回执后，部署用户可修正 Compose 并重新部署。回执丢失时，重试原 deploy 或 remove，appctl 会先重放已保存的批次。重放遇到拒绝时，appctl 会核对端口登记；若发现早先尝试可能已经发布了新的目标，会保留记录，供排查后继续重试。若提示其他项目留下未完成批次，先恢复对应项目，或请管理员按本手册的 DNAT 恢复步骤处理。
+
+以部署用户身份复用已有 Pod 时，显式传入的 bridge 或 IPv4 必须与实际接网相符。托管 Pod 的 infra 仍在运行但接网异常时，deploy 会在重启成员前退出。先用 `appctl status <项目> --network` 和 `sudo -n /usr/local/bin/appnet ip <Pod 登记名>` 核对故障；需要重新接网时，在维护窗口停止该 Pod 的所有业务成员，停止经核对的 infra 容器，再部署项目。若其他项目共享此 Pod，随后启动这些项目的成员。
 
 ### 待验证与回滚
+
+在 Linux 试点项目中，以部署账号将新增的宿主机端口设为 `80`，预期 deploy 在启动服务前报错。改为可用的高位端口后重新部署，核对 `appctl status <项目> --network` 的规则和监听。对已存在的 Appnet Pod 传入另一座 bridge，预期 deploy 在加入业务成员前报错。
+
+回退这次更新时，先完成未确认的 DNAT 批次。在维护窗口备份项目清单和用户 unit，停止受影响的独立容器 unit，再由管理员恢复配套的旧版 appctl 和 appnet。部署账号使用旧版 appctl 按原 bridge 重新 deploy，以重新生成匹配的启停钩子。
 
 以下项目待在 Linux 试点机验证。部署用户分别对已部署的独立容器和外部 Pod 项目执行不带网络参数的 deploy，预期沿用原 bridge 或 Pod，外部 Pod 的所有权继续归原所有者。对运行中的服务执行 `appctl start <项目> <服务>`，预期已接网服务跳过重启，接网检查失败时返回非零并指出服务名。核对 `list` 中标有 Appnet 的登记端口、`status --network` 中的实际规则与监听，以及 `inspect` 中的 Compose 声明。使用同一宿主机端口更换目标端口时，核对一次批量替换后的规则和实际访问结果。回退前先用当前版本完成所有未确认批次，恢复匹配的 appctl 与 sudoers，并在旧版 deploy 时显式传回原 Pod 或 bridge。
 

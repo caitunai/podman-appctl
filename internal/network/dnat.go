@@ -28,6 +28,9 @@ type DNATBatchResult struct {
 	Added   int `json:"added"`
 	Updated int `json:"updated"`
 	Removed int `json:"removed"`
+	// Rejected confirms validation failed before staging or applying changes,
+	// with no pending host transaction to recover.
+	Rejected bool `json:"rejected,omitzero"`
 }
 
 type forwardPort struct {

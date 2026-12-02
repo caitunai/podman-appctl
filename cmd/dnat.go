@@ -48,10 +48,10 @@ func newDNATApplyCommand(apply func(context.Context, io.Writer, network.DNATBatc
 				return err
 			}
 			result, err := apply(command.Context(), command.ErrOrStderr(), network.DNATBatch{Add: add, Remove: remove})
-			if err != nil {
+			if err != nil && !result.Rejected {
 				return err
 			}
-			return writeJSONResult(command.OutOrStdout(), "DNAT batch", result, nil)
+			return writeJSONResult(command.OutOrStdout(), "DNAT batch", result, err)
 		},
 	}
 	const mapping = "SERVICE:PROTOCOL:HOST_PORT:CONTAINER_PORT[:EXCLUDED_IFACE...]"
