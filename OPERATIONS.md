@@ -450,6 +450,8 @@ sudo env -u SUDO_UID /usr/local/bin/appnet status appnet-ops-demo
 
 本节适用于试点 Linux 服务器上的 systemd、rootless Podman 5.4.2 和 Podlet。管理员按第 2、3 节安装并初始化 Appnet，并将新版 `appctl.py` 安装为 root 所有、部署用户可执行的 `/usr/local/bin/appctl`。以下以 `www` 为部署用户。先确认试点的固定 IPv4、服务名和发布端口空闲。使用额外 bridge 时，由管理员运行 `appnet config add-bridge` 和 `appnet init --bridge <名称>`。
 
+appctl 默认使用当前非 root 账号。其他账号可在自己的 systemd 用户会话中运行；例如项目位于 `~/apps/myapp/compose.yml` 时，先执行 `export APPCTL_BASE_DIR="$HOME/apps"`，再执行 `appctl deploy myapp`。需要在自动化脚本中核对身份时可设置 `APPCTL_USER`。使用 Appnet 时，管理员按第 6.1 节授权实际部署账号，Pod、服务登记及托管 Pod 创建所需的 bridge 归属均按该账号的 UID 核对。
+
 ### 加入已有 Pod
 
 部署用户执行 `appctl deploy myapp --pod backend`，或把 `x-appctl-pod: backend` 写在项目 `compose.yml` 顶层后执行 `appctl deploy myapp`。命令行选择优先。普通 Pod 的宿主机映射由创建 Pod 时的发布参数定义。

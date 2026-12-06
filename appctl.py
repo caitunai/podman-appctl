@@ -17,7 +17,7 @@
 #   Global output flags: --verbose/-v, --no-color (also accepted after command).
 #
 # Environment configuration (set before invoking appctl):
-#   APPCTL_USER=www                 Expected non-root account; does not switch users.
+#   APPCTL_USER                     Optional expected account; defaults to the invoking user.
 #   APPCTL_BASE_DIR=/var/www         Absolute root containing APP/compose.yml.
 #   APPCTL_PODMAN_VERSION=5.4        Podlet compatibility target (major.minor).
 #   Unset variables use the defaults above; empty or invalid values are rejected.
@@ -29,6 +29,7 @@
 #   * Reads APPCTL_BASE_DIR/APP/compose.yml; generates .container/.network/.volume
 #     via Podlet for APPCTL_PODMAN_VERSION. No podman compose up/down.
 #   * Substitutes ${NAME} from the project's compose.env or --env-file.
+#   * Supports top-level Compose extensions via PyYAML when Podlet rejects them.
 #   * Immutable image tags: use local cache; --pull checks registry even if cached.
 #   * Per-service fingerprints: Quadlet, image ID, regular bind-mounted files,
 #     EnvironmentFile, and local Quadlet drop-ins. No recursive data-dir hashing.
@@ -75,7 +76,7 @@
 #     Put identity, mounts and lifecycle in Compose, not local drop-ins.
 #     Config directories, secret values, remote dependencies, ports across projects,
 #     and arbitrary external runtime changes are not comprehensively audited.
-#   * Install as root-owned /usr/local/bin/appctl; Python 3 stdlib only.
+#   * Install as root-owned /usr/local/bin/appctl; PyYAML is optional.
 #     Requires podlet, podman, systemctl and deployment user linger/session bus.
 #     Never use concurrently with another deployment tool or edit units during deploy.
 
@@ -94,6 +95,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 from collections import Counter
 import subprocess
 from graphlib import CycleError, TopologicalSorter
@@ -103,10 +105,8 @@ import time
 import uuid
 
 VERSION = '4.2'
-DEFAULT_USER = 'www'
 DEFAULT_BASE_DIR = '/var/www'
 DEFAULT_PODMAN_VERSION = '5.4'
-DEPLOY_USER = DEFAULT_USER
 BASE = Path(DEFAULT_BASE_DIR)
 HOME = Path.home()
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or HOME / '.config')
@@ -132,6 +132,7 @@ class CommandError(DeployError):
     def __init__(self, args, code, stdout, stderr):
         self.args_run = args
         self.stdout = stdout
+        self.stderr = stderr
         self.details = '\n'.join(x.strip() for x in (stdout, stderr) if x and x.strip())
         super().__init__(f'{shlex.join(args)} failed (exit {code})')
 
@@ -195,8 +196,15 @@ def fail(message): raise DeployError(message)
 
 def configure():
     """Read and validate environment overrides before touching deployment state."""
-    global DEPLOY_USER, BASE, PODMAN_VERSION
-    user = os.environ.get('APPCTL_USER', DEFAULT_USER)
+    global BASE, PODMAN_VERSION
+    uid = os.getuid()
+    if uid == 0 or os.geteuid() == 0:
+        fail('Run appctl as a non-root deployment account, not root')
+    try:
+        actual_user = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        fail(f'No deployment account name found for UID {uid}')
+    user = os.environ.get('APPCTL_USER', actual_user)
     base = os.environ.get('APPCTL_BASE_DIR', DEFAULT_BASE_DIR)
     version = os.environ.get('APPCTL_PODMAN_VERSION', DEFAULT_PODMAN_VERSION)
     if not user or any(c.isspace() for c in user):
@@ -205,13 +213,10 @@ def configure():
         fail('APPCTL_BASE_DIR must be a non-empty absolute path')
     if not re.fullmatch(r'[0-9]+\.[0-9]+', version):
         fail('APPCTL_PODMAN_VERSION must use major.minor format (e.g. 5.4)')
-    # Do not switch identities or let environment overrides enable rootful use.
-    if os.getuid() == 0 or os.geteuid() == 0:
-        fail('Run appctl as a non-root deployment account, not root')
-    actual_user = pwd.getpwuid(os.getuid()).pw_name
     if actual_user != user:
         fail(f'Run as {user} (APPCTL_USER); current user is {actual_user}')
-    DEPLOY_USER, BASE, PODMAN_VERSION = user, Path(base), version
+    BASE, PODMAN_VERSION = Path(base), version
+    return actual_user
 
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
 
@@ -491,25 +496,35 @@ def named_volumes(fields):
 
 def file_inputs(path):
     fields = parse(path)['Container']; result = {}
-    def track(s, optional=False, directory=True):
+    def track(s, *, bind=False, optional=False):
         if '%' in s or not s.startswith('/'): fail(f'Non-literal config path in {path.name}')
         p = Path(s)
-        if p.is_file(): result[s] = digest(p)
-        elif p.is_dir() and directory: return
-        elif optional and not p.exists(): result[s] = 'missing-optional'
-        else: fail(f'Missing/invalid config or bind source: {s}')
+        try:
+            info = p.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            if optional:
+                result[s] = 'missing-optional'
+                return
+            fail(f'Missing config or bind source: {s}')
+        if stat.S_ISREG(info.st_mode):
+            result[s] = digest(p)
+        elif bind and stat.S_ISSOCK(info.st_mode):
+            # A file bind mount keeps the old inode if the socket is recreated.
+            result[s] = f'socket:{info.st_dev}:{info.st_ino}'
+        elif not (bind and stat.S_ISDIR(info.st_mode)):
+            fail(f'Invalid config or bind source type: {s}')
     for v in fields.get('Volume', []):
         source, _, _ = split_volume(v)
-        if source.startswith('/'): track(source)
+        if source.startswith('/'): track(source, bind=True)
         elif source.startswith(('.', '~', '%')): fail(f'Unresolved bind path in {path.name}')
     for v in fields.get('EnvironmentFile', []):
-        for s in shlex.split(v): track(s.lstrip('-'), s.startswith('-'), False)
+        for s in shlex.split(v): track(s.lstrip('-'), optional=s.startswith('-'))
     for v in fields.get('Mount', []):
         opts = mount_options(v)
         if opts.get('type') == 'bind':
             source = opts.get('source') or opts.get('src')
             if not source: fail(f'Missing Mount source in {path.name}')
-            track(source)
+            track(source, bind=True)
     return result
 
 def fingerprint_inputs(path, image_id, projected=None):
@@ -1004,18 +1019,50 @@ def render_compose(compose, env_file):
     return rendered if rendered != text else None
 
 
+def strip_compose_extensions(content):
+    try:
+        import yaml
+    except ImportError:
+        fail('Top-level Compose extensions require PyYAML for the Python running appctl (python3-yaml on Debian)')
+    try:
+        # Resolve aliases as YAML nodes before dropping extension keys. Keep scalar
+        # text and merge keys in YAML so Podlet still interprets their values.
+        document = yaml.compose(content, Loader=yaml.SafeLoader)
+        if not isinstance(document, yaml.MappingNode):
+            return None
+        fields = [(key, value) for key, value in document.value
+                  if not (isinstance(key, yaml.ScalarNode) and key.value.startswith('x-')
+                          and key.value != 'x-appctl-pod')]
+        if len(fields) == len(document.value):
+            return None
+        document.value = fields
+        return yaml.serialize(document, Dumper=yaml.SafeDumper, allow_unicode=True)
+    except (yaml.YAMLError, RecursionError):
+        fail('Could not prepare Compose extensions. Check the YAML and its anchor references.')
+
+
 def generate_quadlets(compose, directory, rendered):
-    run('podlet', '--podman-version', PODMAN_VERSION, '--file', directory,
-        '--absolute-host-paths', str(compose.parent), '--install', '--wanted-by', 'default.target',
-        '--skip-services-check', 'compose', str(compose) if rendered is None else '-',
-        capture=False, input_text=rendered)
-    return {path.name: path for path in Path(directory).iterdir()}
+    command = ('podlet', '--podman-version', PODMAN_VERSION, '--file', directory,
+               '--absolute-host-paths', str(compose.parent), '--install', '--wanted-by', 'default.target',
+               '--skip-services-check', 'compose')
+    output = Path(directory)
+    try:
+        run(*command, str(compose) if rendered is None else '-', capture=False, input_text=rendered)
+    except CommandError as error:
+        if 'compose extensions are not supported' not in error.stderr or any(output.iterdir()):
+            raise
+        content = rendered if rendered is not None else compose.read_text(encoding='utf-8')
+        prepared = strip_compose_extensions(content)
+        if prepared is None:
+            raise
+        run(*command, '-', capture=False, input_text=prepared)
+    return {path.name: path for path in output.iterdir()}
 
 
 def compose_for_podlet(compose, env_file):
     rendered = render_compose(compose, env_file)
     content = rendered if rendered is not None else compose.read_text(encoding='utf-8')
-    # Podlet rejects Compose extensions. Consume appctl's top-level scalar before conversion.
+    # Consume appctl's own top-level scalar before conversion.
     entries = list(re.finditer(r"""^(?:x-appctl-pod|'x-appctl-pod'|"x-appctl-pod")[ \t]*:(.*)$""",
                                content, re.MULTILINE))
     if not entries:
@@ -2957,7 +3004,7 @@ def parse_args(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(
         prog='appctl', description='Compose / Podlet / Quadlet application management',
-        epilog=(f'Environment: APPCTL_USER (default: {DEFAULT_USER}), '
+        epilog=('Environment: APPCTL_USER (default: current non-root account), '
                 f'APPCTL_BASE_DIR (default: {DEFAULT_BASE_DIR}), '
                 f'APPCTL_PODMAN_VERSION (default: {DEFAULT_PODMAN_VERSION}).'))
     parser.add_argument('--version',action='version',version='appctl '+VERSION)
@@ -3061,13 +3108,13 @@ def main(argv=None):
     args=parse_args(argv)
     OUT.verbose=args.verbose
     if args.no_color: OUT.color=False
-    configure()
+    deploy_user = configure()
     if args.command == 'appnet-status':
         filters = ('--project', args.project) if args.project else ((args.service,) if args.service else ())
         result = subprocess.run((*SUDO_APPNET, 'status', *filters))
         return result.returncode if result.returncode >= 0 else 128 - result.returncode
     if OUT.verbose:
-        OUT.line('INFO', f'User: {DEPLOY_USER} | Base: {BASE} | Podman target: {PODMAN_VERSION}')
+        OUT.line('INFO', f'User: {deploy_user} | Base: {BASE} | Podman target: {PODMAN_VERSION}')
     required = ['podman', 'systemctl'] if args.command in ('deploy', 'start', 'stop', 'restart', 'remove', 'status', 'list') else []
     if args.command in ('deploy', 'inspect'):
         required.append('podlet')

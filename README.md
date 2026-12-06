@@ -25,8 +25,8 @@ For installing and operating the Appnet networking tool with rootless Podman pod
 - **Deployment and operation history** — record structured JSON events, durations, outcomes, and image information, with automatic retention limits.
 - **Concurrent operation protection** — serialize appctl operations for the deployment account using a file lock.
 - **Operator-friendly output** — readable change reasons, status tables, summaries, error diagnostics, and optional verbose output; ANSI colors are disabled for non-interactive output.
-- **Configurable deployment environment** — override the deployment account, application root, and Podlet compatibility target with environment variables.
-- **Minimal dependencies** — a single Python script using only the standard library; no pip packages or external database.
+- **Configurable deployment environment** — set the application root and Podlet compatibility target, and optionally check the invoking account.
+- **Minimal dependencies** — a single Python script. PyYAML is needed if Podlet rejects top-level Compose extensions.
 
 ## How it works
 
@@ -52,17 +52,17 @@ Compose is used as a **configuration format**, not as the runtime orchestrator. 
 | Component | Requirement |
 | --- | --- |
 | Operating system | Linux with systemd user services (Debian 13 is the reference environment) |
-| Python | 3.9 or later; standard library only |
+| Python | 3.9 or later. Optional PyYAML for top-level Compose extensions |
 | Podman | Rootless Podman with Quadlet support; 5.4 is the default compatibility target and reference version |
 | Podlet | A release supporting Compose conversion, `--podman-version` for the chosen compatibility target, `--absolute-host-paths`, and the other flags used by appctl |
-| Deployment account | A configured non-root user (default: `www`) with rootless Podman and an active systemd user manager |
+| Deployment account | The invoking non-root user, with rootless Podman and an active systemd user manager |
 | Application directory | `$APPCTL_BASE_DIR/<app>/compose.yml` (default: `/var/www/<app>/compose.yml`) |
 
 The defaults are designed for the reference environment but can be overridden without modifying the script. Changing the Podlet compatibility target does not install or upgrade Podman, and does not guarantee compatibility with every Podman version. This is not a general-purpose Compose compatibility layer.
 
 ## Installation
 
-**appctl has zero PyPI dependencies.** The single `appctl.py` script uses only the Python 3.9+ standard library. Run it directly with Python. Podman, Podlet, and systemd are separate Linux system requirements.
+Run `appctl.py` directly with Python 3.9 or later. Standard-library Python is sufficient for deployments that do not use the Compose extension fallback. On Debian, install `python3-yaml` to use top-level fields such as `x-runtime` with Podlet versions that reject them. Podman, Podlet, and systemd are separate Linux system requirements. [Compose extension examples](COMPOSE.md#compose-扩展字段和-yaml-锚点)
 
 ### 1. Prepare rootless Podman
 
@@ -75,7 +75,7 @@ sudo apt-get install -y python3 podman uidmap
 
 Install Podlet separately if necessary using its [release binaries](https://github.com/containers/podlet/releases).
 
-Choose a dedicated non-root deployment account (default: `www`), or use an existing rootless Podman account configured through `APPCTL_USER`. The examples below use the defaults. Configure its subordinate UID/GID ranges and rootless networking according to the [Podman rootless guide](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md).
+Run appctl as a dedicated deployment user or an existing rootless Podman user. It uses the account associated with the invoking UID. The examples below use `www`. Configure the account's subordinate UID/GID ranges and rootless networking according to the [Podman rootless guide](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md).
 
 Enable lingering so its systemd user manager can run without an interactive login and start services after boot:
 
@@ -95,7 +95,7 @@ appctl --version
 
 ### 3. Verify the deployment environment
 
-Run deployment commands **as the configured non-root account**, not as root. The following example uses the default account `www`. If using an administrator account, the following opens a shell with access to the deployment user's systemd session, including when `www` has a non-login shell:
+Run deployment commands in the deployment user's session. From an administrator account, the following example opens a shell with access to the `www` systemd user session, including when `www` has a non-login shell:
 
 ```bash
 uid=$(id -u www)
@@ -131,7 +131,7 @@ appctl reads these environment variables at invocation time. Unset variables use
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `APPCTL_USER` | `www` | Expected non-root deployment account. Must match the actual invoking user; appctl never switches users. |
+| `APPCTL_USER` | Current non-root account | Optional account check. When set, the name must match the invoking UID. |
 | `APPCTL_BASE_DIR` | `/var/www` | Absolute path to the application root; each project has its own `<app>/compose.yml`. |
 | `APPCTL_PODMAN_VERSION` | `5.4` | Podlet's Quadlet compatibility target in `major.minor` form (for example, `5.4`). Select a target supported by your Podlet release and installed Podman. |
 
@@ -145,7 +145,6 @@ sudo loginctl enable-linger deploy
 Run the following in the `deploy` account's shell with its rootless Podman environment and systemd user bus available (see Installation above):
 
 ```bash
-export APPCTL_USER=deploy
 export APPCTL_BASE_DIR=/opt/apps
 export APPCTL_PODMAN_VERSION=5.4
 
@@ -496,6 +495,7 @@ A service's deployment fingerprint includes:
 
 - The generated Quadlet file content and resolved local image ID.
 - SHA-256 hashes of regular files mounted using supported `Volume=` or bind `Mount=` definitions, and files referenced by `EnvironmentFile=`.
+- The device and inode of bind-mounted Unix sockets. If Podman recreates its API socket, the next deploy detects the replacement and restarts services that mount it.
 - Project-managed and supported local Quadlet and systemd drop-in files, including service-name prefixes under `$XDG_CONFIG_HOME/systemd/user` (default: `~/.config/systemd/user`).
 
 Configuration file names are not restricted to `.app.toml` or `.env`. Files such as `.appprod.toml`, `settings.json`, and `config.yaml` are tracked when explicitly referenced. Missing required bind sources cause deployment to fail during preflight. Directory contents are deliberately not hashed recursively, so uploaded files, model files, and other persistent data do not trigger deployments.

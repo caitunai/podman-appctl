@@ -1,6 +1,7 @@
 import json
 import os
 import signal
+import socket
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -16,6 +17,31 @@ import appctl
 def quadlet(container='', unit=''):
     dependencies = '[Unit]\n' + unit if unit else ''
     return dependencies + '[Container]\nImage=docker.io/library/nginx:test\nPull=never\n' + container
+
+
+class AccountTests(unittest.TestCase):
+    def test_configure_uses_invoking_uid_and_honors_optional_account_check(self):
+        with patch.object(appctl.os, 'getuid', return_value=1001), \
+                patch.object(appctl.os, 'geteuid', return_value=1001), \
+                patch.object(appctl.pwd, 'getpwuid', return_value=SimpleNamespace(pw_name='deploy')) as lookup, \
+                patch.dict(os.environ, {'USER': 'www', 'LOGNAME': 'www'}, clear=True), \
+                patch.multiple(appctl, BASE=appctl.BASE, PODMAN_VERSION=appctl.PODMAN_VERSION):
+            self.assertEqual(appctl.configure(), 'deploy')
+            lookup.assert_called_once_with(1001)
+            self.assertEqual(appctl.BASE, Path('/var/www'))
+            os.environ.update(APPCTL_USER='deploy', APPCTL_BASE_DIR='/srv/apps')
+            self.assertEqual(appctl.configure(), 'deploy')
+            self.assertEqual(appctl.BASE, Path('/srv/apps'))
+            os.environ['APPCTL_USER'] = 'www'
+            with self.assertRaisesRegex(appctl.DeployError, 'current user is deploy'):
+                appctl.configure()
+
+    def test_explicit_user_cannot_enable_rootful_execution(self):
+        for uid, euid in ((0, 0), (1001, 0), (0, 1001)):
+            with self.subTest(uid=uid, euid=euid), patch.object(appctl.os, 'getuid', return_value=uid), \
+                    patch.object(appctl.os, 'geteuid', return_value=euid), patch.dict(os.environ, APPCTL_USER='root'), \
+                    self.assertRaisesRegex(appctl.DeployError, 'non-root'):
+                appctl.configure()
 
 
 class DeployTests(unittest.TestCase):
@@ -949,6 +975,79 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(appctl.parse_args(['--env-file', 'production.env', 'deploy', 'demo']).env_file,
                          Path('production.env'))
 
+    def test_deploy_and_inspect_retry_podlet_with_expanded_extensions(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest('PyYAML required for Compose extensions')
+        project = self.apps / 'demo'
+        project.mkdir()
+        compose = project / 'compose.yml'
+        content = (
+            'x-appctl-pod: backend\n'
+            '"x-environment": &env {MODE: "on", BUILD: "006"}\n'
+            'x-runtime: &runtime\n'
+            '  image: "nginx:${TAG}"\n'
+            '  pull_policy: never\n'
+            '  environment: *env\n'
+            '  read_only: true\n'
+            '  volumes: ["./config:/etc/app:ro"]\n'
+            'services:\n'
+            '  web:\n'
+            '    <<: *runtime\n'
+            '    environment: {<<: *env, MODE: "off"}\n'
+            '  worker: *runtime\n'
+        )
+        compose.write_text(content)
+        (project / 'compose.env').write_text('TAG=1.28\n')
+        self.desired = {'web.container': quadlet(), 'worker.container': quadlet()}
+        conversions = []
+
+        def convert(*command, **kwargs):
+            if command[0] == 'podlet':
+                self.assertEqual(command[-1], '-')
+                self.assertEqual(command[command.index('--absolute-host-paths') + 1], str(project))
+                spec = yaml.safe_load(kwargs['input_text'])
+                self.assertNotIn('x-appctl-pod', spec)
+                if 'x-runtime' in spec:
+                    conversions.append('original')
+                    raise appctl.CommandError(command, 1, '', 'compose extensions are not supported')
+                conversions.append('prepared')
+                self.assertEqual(set(spec), {'services'})
+                for name, mode in (('web', 'off'), ('worker', 'on')):
+                    self.assertEqual(spec['services'][name], {
+                        'image': 'nginx:1.28', 'pull_policy': 'never', 'read_only': True,
+                        'environment': {'MODE': mode, 'BUILD': '006'},
+                        'volumes': ['./config:/etc/app:ro'],
+                    })
+            return self.run_command(*command, **kwargs)
+
+        pod = {'Id': 'a' * 64, 'Name': 'backend'}
+        with patch.object(appctl, 'run', side_effect=convert), patch.object(appctl, 'inspect_pod', return_value=pod):
+            self.assertEqual(self.deploy(), 'success')
+            self.assertIn('PodmanArgs=--pod=backend', (self.quad / 'web.container').read_text())
+            self.assertEqual(self.manifest()['network'], {'pod': 'backend'})
+            self.calls.clear()
+            self.assertIn('web', self.inspect())
+        self.assertEqual(conversions, ['original', 'prepared', 'original', 'prepared'])
+        self.assertEqual(compose.read_text(), content)
+
+    def test_only_podlet_extension_failure_requests_yaml_dependency(self):
+        compose = self.base / 'compose.yml'
+        compose.write_text('x-unused: value\nservices: {}\n')
+        for diagnostic in ('compose extensions are not supported', 'cannot convert services'):
+            with self.subTest(diagnostic=diagnostic), patch.dict('sys.modules', {'yaml': None}), \
+                    patch.object(appctl, 'run', side_effect=appctl.CommandError(('podlet',), 1, '', diagnostic)) as run:
+                if diagnostic.startswith('compose extensions'):
+                    with self.assertRaisesRegex(appctl.DeployError, 'require PyYAML'):
+                        appctl.generate_quadlets(compose, self.quad, None)
+                else:
+                    with self.assertRaises(appctl.CommandError) as failure:
+                        appctl.generate_quadlets(compose, self.quad, None)
+                    self.assertEqual(failure.exception.stderr, diagnostic)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[-1], str(compose))
+
     def test_inspect_reports_declared_ports_and_mounts_for_all_services(self):
         self.desired = {
             'api.container': (
@@ -1292,6 +1391,29 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(self.manifest()['named_volumes'], [])
         fields = appctl.parse(self.quad / 'unrelated.container')['Container']
         self.assertEqual(fields['Environment'][0].split(), ['ONE=1', 'TWO=2'])
+
+    def test_deploy_tracks_replaced_bind_socket(self):
+        endpoint = self.base / 'p.sock'
+        self.desired = {
+            'runner.container': quadlet(f'Volume={endpoint}:/var/run/docker.sock\n'),
+            'worker.container': quadlet(f'Mount=type=bind,src={endpoint},dst=/run/api.sock\n'),
+        }
+        with self.assertRaisesRegex(appctl.DeployError, 'Missing config or bind source'):
+            self.deploy()
+        with socket.socket(socket.AF_UNIX) as original, socket.socket(socket.AF_UNIX) as replacement:
+            original.bind(str(endpoint))
+            self.assertEqual(self.deploy(), 'success')
+            self.assertEqual(self.deploy(), 'noop')
+            replacement.bind(str(self.base / 'new.sock'))
+            os.replace(self.base / 'new.sock', endpoint)
+            self.calls.clear()
+            self.assertEqual(self.deploy(), 'success')
+            self.assertIn(('restart', 'runner.service'), self.calls)
+            self.assertIn(('restart', 'worker.service'), self.calls)
+            self.assertEqual(self.deploy(), 'noop')
+            self.desired = {'runner.container': quadlet(f'EnvironmentFile={endpoint}\n')}
+            with self.assertRaisesRegex(appctl.DeployError, 'Invalid config or bind source type'):
+                self.deploy()
 
     def test_xdg_and_dash_prefix_dropins_are_fingerprinted(self):
         self.desired = {'demo-web.container': quadlet('ServiceName=service-web\n')}
