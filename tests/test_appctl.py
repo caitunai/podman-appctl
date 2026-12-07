@@ -205,10 +205,10 @@ class DeployTests(unittest.TestCase):
             elif action == 'start' and (unit not in self.running or unit in self.jobs):
                 self.start(unit)
 
-    def deploy(self, app='demo', force=False, pull=False, env_file=None, **options):
+    def deploy(self, app='demo', force=False, pull=False, env_file=None, *, compose_filename='compose.yml', **options):
         appdir = self.apps / app
         appdir.mkdir(exist_ok=True)
-        (appdir / 'compose.yml').touch()
+        (appdir / compose_filename).touch()
         project = self.state / app
         project.mkdir(exist_ok=True)
         self.old_files = {name for previous in self.state.iterdir()
@@ -942,8 +942,8 @@ class DeployTests(unittest.TestCase):
         with self.assertRaisesRegex(appctl.DeployError, r'PHP81_IMAGE is empty.*Set PHP81_IMAGE'):
             appctl.render_compose(compose, None)
 
-    def inspect(self, *selectors):
-        compose = self.apps / 'demo/compose.yml'
+    def inspect(self, *selectors, compose_filename='compose.yml'):
+        compose = self.apps / 'demo' / compose_filename
         compose.parent.mkdir(exist_ok=True)
         compose.touch()
         unused_state = self.base / 'unused-state'
@@ -974,6 +974,43 @@ class DeployTests(unittest.TestCase):
         self.assertIn('0.0.0.0:8080:80', report)
         self.assertEqual(appctl.parse_args(['--env-file', 'production.env', 'deploy', 'demo']).env_file,
                          Path('production.env'))
+
+    def test_compose_path_prefers_yml_when_both_files_exist(self):
+        project = self.apps / 'demo'
+        project.mkdir()
+        with self.assertRaisesRegex(appctl.DeployError, r'compose\.yml or .*compose\.yaml'):
+            appctl.compose_path('demo')
+        yaml = project / 'compose.yaml'
+        yaml.touch()
+        self.assertEqual(appctl.compose_path('demo'), yaml)
+        yml = project / 'compose.yml'
+        yml.touch()
+        self.assertEqual(appctl.compose_path('demo'), yml)
+
+    def test_deploy_and_inspect_read_compose_yaml_and_its_env_file(self):
+        project = self.apps / 'demo'
+        project.mkdir()
+        (project / 'compose.yaml').write_text(
+            'services:\n'
+            '  web:\n'
+            '    image: docker.io/library/nginx:test\n'
+            '    pull_policy: never\n'
+            '    ports: ["${PORT}:80"]\n'
+        )
+        (project / 'compose.env').write_text('PORT=18080\n')
+        self.desired = {'web.container': quadlet('PublishPort=18080:80\n')}
+
+        def convert(*command, **kwargs):
+            if command[0] == 'podlet':
+                self.assertEqual(command[-1], '-')
+                self.assertEqual(command[command.index('--absolute-host-paths') + 1], str(project))
+                self.assertIn('ports: ["18080:80"]', kwargs['input_text'])
+            return self.run_command(*command, **kwargs)
+
+        with patch.object(appctl, 'run', side_effect=convert):
+            self.assertEqual(self.deploy(compose_filename='compose.yaml'), 'success')
+            self.calls.clear()
+            self.assertIn('18080:80', self.inspect('web', compose_filename='compose.yaml'))
 
     def test_deploy_and_inspect_retry_podlet_with_expanded_extensions(self):
         try:

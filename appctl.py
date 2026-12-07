@@ -18,7 +18,7 @@
 #
 # Environment configuration (set before invoking appctl):
 #   APPCTL_USER                     Optional expected account; defaults to the invoking user.
-#   APPCTL_BASE_DIR=/var/www         Absolute root containing APP/compose.yml.
+#   APPCTL_BASE_DIR=/var/www         Absolute root containing APP/compose.yml or APP/compose.yaml.
 #   APPCTL_PODMAN_VERSION=5.4        Podlet compatibility target (major.minor).
 #   Unset variables use the defaults above; empty or invalid values are rejected.
 #   The target must be supported by Podlet and compatible with installed Podman.
@@ -26,7 +26,7 @@
 #   Use consistent settings across invocations; changing accounts does not migrate state.
 #
 # Features:
-#   * Reads APPCTL_BASE_DIR/APP/compose.yml; generates .container/.network/.volume
+#   * Reads compose.yml or compose.yaml in APPCTL_BASE_DIR/APP. Generates .container/.network/.volume
 #     via Podlet for APPCTL_PODMAN_VERSION. No podman compose up/down.
 #   * Substitutes ${NAME} from the project's compose.env or --env-file.
 #   * Supports top-level Compose extensions via PyYAML when Podlet rejects them.
@@ -956,10 +956,12 @@ def apply_services(containers, units, order, plans, updates, state, state_path, 
 
 
 def compose_path(app):
-    compose = BASE / app / 'compose.yml'
-    if not compose.is_file():
-        fail(f'Compose not found: {compose}')
-    return compose
+    project = BASE / app
+    for name in ('compose.yml', 'compose.yaml'):
+        compose = project / name
+        if compose.is_file():
+            return compose
+    fail(f'Compose not found: {project / "compose.yml"} or {project / "compose.yaml"}')
 
 
 def read_compose_env(path):
@@ -1068,11 +1070,11 @@ def compose_for_podlet(compose, env_file):
     if not entries:
         return None, rendered
     if len(entries) != 1:
-        fail('Duplicate x-appctl-pod in compose.yml')
+        fail(f'Duplicate x-appctl-pod in {compose.name}')
     entry = entries[0]
     value = re.fullmatch(r"""[ \t]+(['"]?)([A-Za-z0-9][A-Za-z0-9_.-]*)\1(?:[ \t]+#.*)?[ \t]*""", entry[1])
     if value is None:
-        fail('x-appctl-pod must be a single-line Podman pod name in compose.yml')
+        fail(f'x-appctl-pod must be a single-line Podman pod name in {compose.name}')
     return value[2], content[:entry.start()] + content[entry.end():]
 
 
@@ -3012,10 +3014,10 @@ def parse_args(argv=None):
         p.add_argument('--verbose','-v',action='store_true',default=default,help='Show child commands and detailed operation output')
         p.add_argument('--no-color',action='store_true',default=default,help='Disable ANSI colors')
     output_flags(parser, False)
-    env_help = 'Compose substitution file (default: compose.env next to compose.yml)'
+    env_help = 'Compose substitution file (default: compose.env next to the Compose file)'
     parser.add_argument('--env-file', type=Path, metavar='FILE', help=env_help)
     subs=parser.add_subparsers(dest='command',required=True)
-    p=subs.add_parser('deploy',help='Incrementally deploy a project from compose.yml')
+    p=subs.add_parser('deploy',help='Incrementally deploy a project from compose.yml or compose.yaml')
     p.add_argument('app',help=f'Project directory under APPCTL_BASE_DIR (default: {DEFAULT_BASE_DIR})')
     p.add_argument('--pull',action='store_true',help='Check registry even for cached images')
     p.add_argument('--force',action='store_true',help='Restart all desired services')
@@ -3037,12 +3039,12 @@ def parse_args(argv=None):
         ('remove', 'Remove deployed services and optionally their resources'),
         ('status', 'Show runtime or network state for deployed services'),
         ('stats', 'Show resource usage or processes for deployed containers'),
-        ('inspect', 'Show ports and mounts declared in compose.yml'),
+        ('inspect', 'Show ports and mounts declared in the Compose file'),
         ('logs', 'Show logs from deployed containers'),
     ]:
         p=subs.add_parser(action,help=helptext)
         p.add_argument('app',help=f'Project directory under APPCTL_BASE_DIR (default: {DEFAULT_BASE_DIR})')
-        scope = 'all services in compose.yml' if action == 'inspect' else 'all owned container services'
+        scope = 'all services in the Compose file' if action == 'inspect' else 'all owned container services'
         p.add_argument('service', nargs='?', help=f'Compose service name (default: {scope})')
         if action == 'status':
             view = p.add_mutually_exclusive_group()

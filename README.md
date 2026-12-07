@@ -2,7 +2,7 @@
 
 A lightweight, Compose-driven deployment and service management CLI for **rootless Podman, Quadlet, and systemd** on Linux.
 
-Maintain a `compose.yml` for each application, deploy only what has changed, and manage running services through a single command. appctl uses [Podlet](https://github.com/containers/podlet) to generate Quadlet definitions and delegates container lifecycle management to systemd instead of maintaining its own process supervisor.
+Maintain a `compose.yml` or `compose.yaml` for each application, deploy only what has changed, and manage running services through a single command. appctl uses [Podlet](https://github.com/containers/podlet) to generate Quadlet definitions and delegates container lifecycle management to systemd instead of maintaining its own process supervisor.
 
 Designed for self-hosted applications, single-server deployments, and CI/CD workflows where Kubernetes would add unnecessary complexity.
 
@@ -56,13 +56,13 @@ Compose is used as a **configuration format**, not as the runtime orchestrator. 
 | Podman | Rootless Podman with Quadlet support; 5.4 is the default compatibility target and reference version |
 | Podlet | A release supporting Compose conversion, `--podman-version` for the chosen compatibility target, `--absolute-host-paths`, and the other flags used by appctl |
 | Deployment account | The invoking non-root user, with rootless Podman and an active systemd user manager |
-| Application directory | `$APPCTL_BASE_DIR/<app>/compose.yml` (default: `/var/www/<app>/compose.yml`) |
+| Application directory | `$APPCTL_BASE_DIR/<app>/` (default: `/var/www/<app>/`). Use `compose.yml` or `compose.yaml`. If both exist, appctl uses `compose.yml`. |
 
 The defaults are designed for the reference environment but can be overridden without modifying the script. Changing the Podlet compatibility target does not install or upgrade Podman, and does not guarantee compatibility with every Podman version. This is not a general-purpose Compose compatibility layer.
 
 ## Installation
 
-Run `appctl.py` directly with Python 3.9 or later. Standard-library Python is sufficient for deployments that do not use the Compose extension fallback. On Debian, install `python3-yaml` to use top-level fields such as `x-runtime` with Podlet versions that reject them. Podman, Podlet, and systemd are separate Linux system requirements. [Compose extension examples](COMPOSE.md#compose-扩展字段和-yaml-锚点)
+Run `appctl.py` directly with Python 3.9 or later. Standard-library Python is sufficient for deployments that do not use the Compose extension fallback. On Debian, install `python3-yaml` to use top-level fields such as `x-runtime` with Podlet versions that reject them. Podman, Podlet, and systemd are separate Linux system requirements. [Compose extension examples](COMPOSE.md#compose-extensions-and-yaml-anchors)
 
 ### 1. Prepare rootless Podman
 
@@ -132,7 +132,7 @@ appctl reads these environment variables at invocation time. Unset variables use
 | Variable | Default | Description |
 | --- | --- | --- |
 | `APPCTL_USER` | Current non-root account | Optional account check. When set, the name must match the invoking UID. |
-| `APPCTL_BASE_DIR` | `/var/www` | Absolute path to the application root; each project has its own `<app>/compose.yml`. |
+| `APPCTL_BASE_DIR` | `/var/www` | Absolute path to the application root. Each project has a subdirectory containing its Compose file. |
 | `APPCTL_PODMAN_VERSION` | `5.4` | Podlet's Quadlet compatibility target in `major.minor` form (for example, `5.4`). Select a target supported by your Podlet release and installed Podman. |
 
 For example, to use an existing deployment account named `deploy` and an application root at `/opt/apps`, provision the directory as an administrator:
@@ -390,13 +390,13 @@ appctl inspect myapp              # All services in compose.yml
 appctl inspect myapp myapp-api    # One service
 ```
 
-`inspect` uses Podlet to read the current `compose.yml` and works before the first deployment. The port table distinguishes host mappings declared with `ports` from container ports declared with `expose`. It also indicates host networking. The mount table shows the source, container path, and configured options for named volumes, anonymous volumes, bind-mounted files or directories, tmpfs, and mounted secrets.
+`inspect` uses Podlet to read the current Compose file and works before the first deployment. The port table distinguishes host mappings declared with `ports` from container ports declared with `expose`. It also indicates host networking. The mount table shows the source, container path, and configured options for named volumes, anonymous volumes, bind-mounted files or directories, tmpfs, and mounted secrets.
 
 The report reflects configuration declarations. Host ports assigned automatically by Podman and ports opened by the application at runtime depend on the running container. Use the same project and service names as with `deploy` and `status`.
 
 ### Substitute values from compose.env
 
-Place `compose.env` next to the project's `compose.yml` to manage values such as bind addresses and image tags in one place:
+Place `compose.env` next to the project's Compose file to manage values such as bind addresses and image tags in one place:
 
 ```dotenv
 BIND_IP=127.0.0.1
